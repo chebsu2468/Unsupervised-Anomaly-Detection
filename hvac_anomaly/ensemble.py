@@ -41,10 +41,10 @@ class EnsembleManager:
         self.weight_history.append(dict(self.weights))
         return self.weights
 
-    def combine_scores(
-        self,
-        individual_scores: Dict[str, pd.Series],
-    ) -> pd.Series:
+    def combine_scores(self, individual_scores: Dict[str, pd.Series]) -> pd.Series:
+        """Weighted average blended with max — preserves peak signal per
+        min-FN design priority (Req 7.2). Weighted avg alone dilutes single-
+        detector hits below threshold; max alone ignores weight optimisation."""
         if not individual_scores:
             return pd.Series(dtype=float)
         common = None
@@ -52,11 +52,16 @@ class EnsembleManager:
             common = s.index if common is None else common.intersection(s.index)
         if common is None or len(common) == 0:
             return pd.Series(dtype=float)
-        combined = None
-        for name, series in individual_scores.items():
-            w = self.weights.get(name, 0.0)
-            aligned = series.loc[common].fillna(0.0) * w
-            combined = aligned if combined is None else combined + aligned
+
+        df = pd.DataFrame(
+            {name: series.loc[common].fillna(0.0)
+             for name, series in individual_scores.items()}
+        )
+        weighted = sum(self.weights.get(name, 0.0) * df[name]
+                       for name in df.columns)
+        peak = df.max(axis=1)
+        # 40% consensus + 60% peak — a single confident detector triggers.
+        combined = 0.4 * weighted + 0.6 * peak
         combined.name = "ensemble_score"
         return combined
 

@@ -39,21 +39,20 @@ class BatchProcessor:
                     logger.error("Batch failed for %s: %s", eq_id, exc)
         return alerts
 
-    def _process_batch(self, eq_id: str,
-                       batch: pd.DataFrame) -> List[Dict]:
+    def _process_batch(self, eq_id: str, batch: pd.DataFrame) -> List[Dict]:
         processed = self.preprocessor.preprocess(batch)
         individual: Dict[str, pd.Series] = {}
         for name, det in self.detectors.items():
             try:
                 scored = det.detect(processed)
                 individual[name] = scored["normalized_score"]
-            except Exception:
-                continue
+            except Exception as exc:
+                logger.warning("Detector %s failed on %s: %s", name, eq_id, exc)
         if not individual:
             return []
         combined = self.ensemble.combine_scores(individual)
         alerts: List[Dict] = []
-        threshold = self.threshold_mgr.get_threshold("default")
+        threshold = self.threshold_mgr.get_threshold("ensemble")  # ← "ensemble", not "default"
         for idx, score in combined.items():
             if score < threshold:
                 continue
@@ -62,6 +61,7 @@ class BatchProcessor:
                 "timestamp": row.get("timestamp"),
                 "equipment_id": eq_id,
                 "system_id": row.get("system_id"),
+                "category": row.get("category", "MISC"),
                 "anomaly_type": "inefficiency",
                 "confidence_score": float(score),
                 "severity_level": "high" if score > 0.95 else "medium",

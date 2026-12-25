@@ -29,6 +29,7 @@ class AlertGenerator:
             "timestamp": str(anomaly.get("timestamp")),
             "equipment_id": anomaly.get("equipment_id"),
             "system_id": anomaly.get("system_id"),
+            "category": anomaly.get("category", "MISC"),  # ← add
             "anomaly_type": anomaly.get("anomaly_type", "unknown"),
             "confidence_score": float(anomaly.get("confidence_score", 0.0)),
             "severity_level": anomaly.get("severity_level", "medium"),

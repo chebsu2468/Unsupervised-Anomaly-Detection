@@ -57,20 +57,27 @@ class AnomalyDetector:
             raise ValueError("Cannot fit on empty data")
         self.model.fit(X)
         self._fitted = True
+        raw = self._raw_scores(X)
+        self._score_lo = float(np.min(raw))
+        self._score_hi = float(np.max(raw))
+        self._score_span = max(self._score_hi - self._score_lo, 1e-12)
         return self
+
+    def _raw_scores(self, X: np.ndarray) -> np.ndarray:
+        if hasattr(self.model, "decision_function"):
+            return -self.model.decision_function(X)
+        return -self.model.score_samples(X)
 
     def detect(self, test_data: pd.DataFrame) -> pd.DataFrame:
         if not self._fitted:
             raise RuntimeError("Detector must be fitted before detect()")
         X = self._extract_features(test_data)
-        if hasattr(self.model, "decision_function"):
-            raw = -self.model.decision_function(X)
-        else:
-            raw = -self.model.score_samples(X)
+        raw = self._raw_scores(X)
         result = test_data.copy()
         result["raw_score"] = raw
-        result["normalized_score"] = self._normalize(raw)
-        result["confidence"] = result["normalized_score"].clip(0.0, 1.0)
+        result["normalized_score"] = np.clip(
+            (raw - self._score_lo) / self._score_span, 0.0, 1.0)
+        result["confidence"] = result["normalized_score"]
         result["detection_algorithm"] = self.algorithm
         return result
 

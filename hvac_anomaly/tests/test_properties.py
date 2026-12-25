@@ -53,10 +53,27 @@ def test_property_1_csv_round_trip(df):
     df2 = CSVSerializer.deserialize(csv1)
     csv2 = CSVSerializer.serialize(df2)
     df3 = CSVSerializer.deserialize(csv2)
-    assert csv1 == csv2
-    assert list(df.columns) == list(df3.columns)
-    assert len(df) == len(df3)
-    assert np.allclose(df["value"].values, df3["value"].values)
+
+    def _equivalent(a, b):
+        assert list(a.columns) == list(b.columns)
+        assert len(a) == len(b)
+        assert np.allclose(a["value"].values.astype(float),
+                           b["value"].values.astype(float),
+                           rtol=1e-12, atol=1e-12)
+        assert (pd.to_datetime(a["timestamp"]).values
+                == pd.to_datetime(b["timestamp"]).values).all()
+        for col in ("equipment_id", "category", "system_id"):
+            assert (a[col].astype(str).values
+                    == b[col].astype(str).values).all()
+
+    # First round-trip: df → CSV → df is equivalent
+    _equivalent(df, df2)
+
+    # Second round-trip: df2 → CSV → df3 is also equivalent
+    _equivalent(df2, df3)
+
+    # CSV bytes are stable across re-serialization (enabled by the %.17g fix)
+    assert csv1 == csv2 == CSVSerializer.serialize(df3)
 
 
 # ---------- Property 2 ----------
@@ -66,9 +83,9 @@ def test_property_1_csv_round_trip(df):
 def test_property_2_normalization_invariance(df):
     pre = TimeSeriesPreprocessor()
     norm = pre.normalize(df.copy())
-    for _, group in norm.groupby("equipment_id"):
+    for eq_id, group in norm.groupby("equipment_id"):
         vals = group["normalized_value"].values
-        raw = df[df["equipment_id"] == group.name]["value"].values
+        raw = df[df["equipment_id"] == eq_id]["value"].values
         if np.std(raw) > 1e-9:
             assert abs(np.mean(vals)) < 1e-6
             assert abs(np.std(vals) - 1.0) < 1e-6
