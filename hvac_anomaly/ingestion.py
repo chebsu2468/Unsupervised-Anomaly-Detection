@@ -105,8 +105,11 @@ class CSVSerializer:
 
     @staticmethod
     def serialize(df: pd.DataFrame) -> str:
-        return df.to_csv(index=False)
+        return df.to_csv(index=False, float_format="%.17g")
 
     @staticmethod
     def deserialize(csv_text: str) -> pd.DataFrame:
-        return pd.read_csv(StringIO(csv_text))
+        return pd.read_csv(
+            StringIO(csv_text),
+            float_precision="round_trip",
+        )
