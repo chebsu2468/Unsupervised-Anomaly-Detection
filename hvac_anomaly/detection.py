@@ -1,4 +1,4 @@
-"""Anomaly Detector: multiple unsupervised algorithms + type classification."""
+"""Anomaly Detector: unsupervised algorithms, binary anomaly/none output."""
 import logging
 
 import numpy as np
@@ -15,9 +15,13 @@ FEATURE_COLUMNS = [
 
 
 class AnomalyDetector:
-    """Wrapper around sklearn anomaly detection algorithms."""
+    """Wrapper around sklearn anomaly detection algorithms.
 
-    VALID_TYPES = ("failure", "inefficiency", "temporal", "silent")
+    Classification is binary: a point is either "anomaly" (score >= threshold)
+    or "none" (score < threshold). There is no anomaly sub-typing.
+    """
+
+    VALID_TYPES = ("anomaly", "none")
 
     def __init__(self, algorithm: str = "isolation_forest", **params):
         self.algorithm = algorithm
@@ -57,27 +61,20 @@ class AnomalyDetector:
             raise ValueError("Cannot fit on empty data")
         self.model.fit(X)
         self._fitted = True
-        raw = self._raw_scores(X)
-        self._score_lo = float(np.min(raw))
-        self._score_hi = float(np.max(raw))
-        self._score_span = max(self._score_hi - self._score_lo, 1e-12)
         return self
-
-    def _raw_scores(self, X: np.ndarray) -> np.ndarray:
-        if hasattr(self.model, "decision_function"):
-            return -self.model.decision_function(X)
-        return -self.model.score_samples(X)
 
     def detect(self, test_data: pd.DataFrame) -> pd.DataFrame:
         if not self._fitted:
             raise RuntimeError("Detector must be fitted before detect()")
         X = self._extract_features(test_data)
-        raw = self._raw_scores(X)
+        if hasattr(self.model, "decision_function"):
+            raw = -self.model.decision_function(X)
+        else:
+            raw = -self.model.score_samples(X)
         result = test_data.copy()
         result["raw_score"] = raw
-        result["normalized_score"] = np.clip(
-            (raw - self._score_lo) / self._score_span, 0.0, 1.0)
-        result["confidence"] = result["normalized_score"]
+        result["normalized_score"] = self._normalize(raw)
+        result["confidence"] = result["normalized_score"].clip(0.0, 1.0)
         result["detection_algorithm"] = self.algorithm
         return result
 
@@ -91,16 +88,9 @@ class AnomalyDetector:
         return (scores - lo) / (hi - lo)
 
     def get_anomaly_type(self, row: pd.Series) -> str:
-        if row.get("dead_sensor_flag", False):
-            return "silent"
-        std = abs(float(row.get("rolling_std", 0.0)))
-        mean = abs(float(row.get("rolling_mean", 0.0)))
-        seasonal = abs(float(row.get("seasonal_indicator", 0.0)))
-        if std > 1.5 and mean > 1.5:
-            return "failure"
-        if seasonal > 0.8 and mean < 1.0:
-            return "temporal"
-        return "inefficiency"
+        """Binary classification — this method is only called on rows that
+        already exceeded the anomaly threshold, so always returns 'anomaly'."""
+        return "anomaly"
 
     def get_confidence_score(self, anomaly_score: float) -> float:
         return float(np.clip(anomaly_score, 0.0, 1.0))

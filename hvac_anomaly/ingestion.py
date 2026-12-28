@@ -25,10 +25,12 @@ TIMESTAMP_ALIASES = (
     "Date_Time", "Date/Time", "record_time",
 )
 
-# ── Metadata columns we should not treat as sensor values ─────────────
+# Columns that are never sensor value columns. NOTE: "value" is intentionally
+# NOT in this set — CSVs with a column literally named "value" must have it
+# detected as the sensor value column.
 _METADATA_COLS = {
     "timestamp", "equipment_id", "system_id", "category",
-    "date", "year", "source_file", "sensor", "value",
+    "date", "year", "source_file", "sensor",
 }
 
 
@@ -178,7 +180,7 @@ class DataIngestionEngine:
                   csv_path: Path) -> Optional[pd.DataFrame]:
         df = df.copy()
         df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce",
-                                         format="mixed")
+                                          format="mixed")
         df = df.dropna(subset=["timestamp"])
         if df.empty:
             return None
@@ -191,7 +193,7 @@ class DataIngestionEngine:
         system_id = self._system_of(csv_path, df)
         file_stem = csv_path.stem.lstrip("_") or csv_path.stem
 
-        # ── Identify sensor (value) columns ────────────────────────────
+        # Identify sensor (value) columns — numeric cols not in metadata set.
         value_cols: List[str] = []
         for c in df.columns:
             if c in _METADATA_COLS:
@@ -205,7 +207,8 @@ class DataIngestionEngine:
         # ── Case 1: wide CSV with multiple sensors → melt to long ──────
         if len(value_cols) > 1:
             meta_cols = [c for c in ("timestamp", "category", "date",
-                                     "year", "source_file")
+                                     "year", "source_file",
+                                     "equipment_id", "system_id")
                          if c in df.columns]
             melted = df.melt(
                 id_vars=meta_cols,
@@ -213,17 +216,21 @@ class DataIngestionEngine:
                 var_name="sensor",
                 value_name="value",
             )
-            melted["system_id"] = system_id
-            melted["equipment_id"] = (
-                file_stem + "::" + melted["sensor"].astype(str))
+            if "system_id" not in melted.columns:
+                melted["system_id"] = system_id
+            if "equipment_id" not in melted.columns:
+                melted["equipment_id"] = (
+                    file_stem + "::" + melted["sensor"].astype(str))
             return melted
 
-        # ── Case 2: single sensor column → rename to "value" ───────────
+        # ── Case 2: single sensor column ───────────────────────────────
         if "value" not in df.columns:
             df = df.rename(columns={value_cols[0]: "value"})
         df["sensor"] = value_cols[0]
-        df["system_id"] = system_id
-        df["equipment_id"] = file_stem
+        if "system_id" not in df.columns:
+            df["system_id"] = system_id
+        if "equipment_id" not in df.columns:
+            df["equipment_id"] = file_stem
         return df
 
     # ---- hierarchy ----------------------------------------------------

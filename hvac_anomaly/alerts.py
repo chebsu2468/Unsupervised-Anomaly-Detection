@@ -20,8 +20,6 @@ class AlertGenerator:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-    # ---- formatting ----------------------------------------------------
-
     def format_alert(self, anomaly: Dict,
                      context: Optional[Dict] = None) -> Dict:
         alert = {
@@ -29,8 +27,9 @@ class AlertGenerator:
             "timestamp": str(anomaly.get("timestamp")),
             "equipment_id": anomaly.get("equipment_id"),
             "system_id": anomaly.get("system_id"),
-            "category": anomaly.get("category", "MISC"),  # ← add
-            "anomaly_type": anomaly.get("anomaly_type", "unknown"),
+            "category": anomaly.get("category", "MISC"),
+            # Binary classification — alerts are always "anomaly"
+            "anomaly_type": anomaly.get("anomaly_type", "anomaly"),
             "confidence_score": float(anomaly.get("confidence_score", 0.0)),
             "severity_level": anomaly.get("severity_level", "medium"),
             "recommended_action": anomaly.get(
@@ -40,8 +39,6 @@ class AlertGenerator:
         if context:
             alert["hierarchical_context"] = context
         return alert
-
-    # ---- writers -------------------------------------------------------
 
     def generate_csv(self, alerts: List[Dict], date: str,
                      category: str) -> str:
