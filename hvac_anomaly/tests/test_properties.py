@@ -66,13 +66,8 @@ def test_property_1_csv_round_trip(df):
             assert (a[col].astype(str).values
                     == b[col].astype(str).values).all()
 
-    # First round-trip: df → CSV → df is equivalent
     _equivalent(df, df2)
-
-    # Second round-trip: df2 → CSV → df3 is also equivalent
     _equivalent(df2, df3)
-
-    # CSV bytes are stable across re-serialization (enabled by the %.17g fix)
     assert csv1 == csv2 == CSVSerializer.serialize(df3)
 
 
@@ -121,7 +116,8 @@ def test_property_4_feature_engineering_consistency(df):
 
 # ---------- Property 6 ----------
 
-VALID_TYPES = {"failure", "inefficiency", "temporal", "silent"}
+# Binary classification — only "anomaly" is valid for flagged rows
+VALID_TYPES = {"anomaly"}
 
 
 @settings(max_examples=50, suppress_health_check=[HealthCheck.too_slow])
@@ -148,7 +144,6 @@ def test_property_7_grid_search_exhaustiveness():
     opt = GridSearchOptimizer(spaces)
     df = _prepared(60, seed=1)
     opt.optimize("isolation_forest", df)
-    # 2 * 2 * 2 = 8 combinations
     assert len(opt.get_search_history()) == 8
 
 
@@ -179,7 +174,6 @@ def test_property_9_ensemble_weight_optimization():
     ens = EnsembleManager(dets)
     ens.optimize_weights(df, None)
     assert abs(sum(ens.weights.values()) - 1.0) < 1e-6
-    # Contribution percentages are interpretable as weights
     assert all(w >= 0 for w in ens.get_model_contributions().values())
 
 
@@ -222,7 +216,7 @@ def test_property_11_threshold_calibration():
 def test_property_12_conservative_fallback():
     tm = ThresholdManager(default_threshold=0.9)
     t = tm.calibrate(pd.Series([0.3]), None, anomaly_type="silent")
-    assert t == 0.9  # default, no borrowing from other categories
+    assert t == 0.9
     assert "silent" in tm.type_thresholds
 
 
@@ -261,7 +255,7 @@ def test_property_15_alert_serialization(n_alerts):
         "alert_id": str(i),
         "timestamp": "2024-01-01 00:00:00",
         "equipment_id": "EQ_1",
-        "anomaly_type": "failure",
+        "anomaly_type": "anomaly",
         "confidence_score": 0.9,
         "severity_level": "high",
     } for i in range(n_alerts)]
@@ -278,7 +272,7 @@ def test_property_16_missing_context_immediate_emit(tmp_path):
     gen = AlertGenerator(str(tmp_path))
     alert = gen.format_alert(
         {"timestamp": "2024-01-01", "equipment_id": "EQ_X",
-         "anomaly_type": "failure", "confidence_score": 0.9})
+         "anomaly_type": "anomaly", "confidence_score": 0.9})
     assert alert["equipment_id"] == "EQ_X"
     assert "hierarchical_context" not in alert
 
@@ -314,7 +308,6 @@ def test_property_19_reoptimization_triggers():
 
 def test_property_20_visualization_encoding_consistency():
     from hvac_anomaly.visualization import VisualizationEngine
-    # All defined anomaly types must have unique colors
     colors = VisualizationEngine.ANOMALY_COLORS
     assert set(colors.keys()) == VALID_TYPES
     assert len(set(colors.values())) == len(colors)
@@ -332,7 +325,6 @@ def test_property_21_error_handling_continuity(tmp_path):
         "value": [1.0, 2.0, 3.0, 4.0, 5.0],
     })
     good.to_csv(day_dir / "good.csv", index=False)
-    # Malformed file (no timestamp column)
     (day_dir / "bad.csv").write_text("not_a,timestamp\nhello,world\n")
 
     engine = DataIngestionEngine(str(tmp_path), ["AMB"])

@@ -1,19 +1,11 @@
 #!/usr/bin/env python
-"""plot_alerts_gui.py — desktop viewer: Date → Target CSV → Chart evaluation.
+"""plot_alerts_gui.py — desktop viewer: Date → Target CSV → Checkbox sensors → Chart.
 
-Left panel:
-  1. Target CSV (files on that date: R_1_冰水機.csv, 中央冰水系統.csv, ...)
-  2. Sensors in chosen CSV (each column of that CSV)
-
-Right panel:
-  - Chosen CSV evaluation chart (all sensors: normalized values + markers,
-    anomaly scores + threshold)
-  - Clicking a sensor drills down to raw value + score for that sensor
+Binary classification: each point is either "anomaly" or "none".
 """
 import argparse
 import json
 import re
-import sys
 import threading
 import traceback
 from pathlib import Path
@@ -69,14 +61,14 @@ def _check_cjk_fonts():
 _check_cjk_fonts()
 
 
-COLORS = {
-    "failure": "#e74c3c",
-    "inefficiency": "#f39c12",
-    "temporal": "#3498db",
-    "silent": "#9b59b6",
-    "unknown": "#7f8c8d",
-    "normal": "#95a5a6",
-}
+CHECKED = "☑"
+UNCHECKED = "☐"
+
+# Binary classification — single color for all anomaly markers
+ANOMALY_COLOR = "#e74c3c"
+ANOMALY_LABEL = "anomaly"
+LABEL_ANOMALY = "anomaly"
+LABEL_NONE = "none"
 
 LINE_COLORS = [
     "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
@@ -113,6 +105,7 @@ class AlertViewer:
 
         self.selected_csv_key = None
         self.csv_info = {}
+        self.checked_sensors = set()
 
         self._build_ui()
         self._refresh_date_combo()
@@ -134,8 +127,9 @@ class AlertViewer:
 
     def _build_ui(self):
         self.root = tk.Tk()
-        self.root.title("HVAC Anomaly Viewer — Date → Target CSV → Evaluation")
-        self.root.geometry("1480x940")
+        self.root.title(
+            "HVAC Anomaly Viewer — Date → Target CSV → Checkbox sensors → Chart")
+        self.root.geometry("1520x960")
 
         top = ttk.Frame(self.root)
         top.pack(fill="x", padx=8, pady=6)
@@ -180,10 +174,10 @@ class AlertViewer:
         main_pane = ttk.PanedWindow(self.root, orient="horizontal")
         main_pane.pack(fill="both", expand=True, padx=8, pady=4)
 
-        # ── Left panel: (2) Target CSV list + (3) Sensors in CSV ──────
         left_pane = ttk.PanedWindow(main_pane, orient="vertical")
         main_pane.add(left_pane, weight=1)
 
+        # Target CSV list
         csv_frame = ttk.Frame(left_pane)
         left_pane.add(csv_frame, weight=2)
         ttk.Label(csv_frame,
@@ -195,34 +189,46 @@ class AlertViewer:
             show="tree headings", height=14)
         self.csv_tree.heading("#0", text="Target CSV")
         self.csv_tree.heading("n_sensors", text="Cols")
-        self.csv_tree.heading("n_alerts", text="Alerts")
+        self.csv_tree.heading("n_alerts", text="Anomalies")
         self.csv_tree.heading("max_score", text="Max")
-        self.csv_tree.column("#0", width=220)
+        self.csv_tree.column("#0", width=210)
         self.csv_tree.column("n_sensors", width=42, anchor="e")
-        self.csv_tree.column("n_alerts", width=50, anchor="e")
+        self.csv_tree.column("n_alerts", width=60, anchor="e")
         self.csv_tree.column("max_score", width=52, anchor="e")
         self.csv_tree.pack(fill="both", expand=True)
         self.csv_tree.bind("<<TreeviewSelect>>", self._on_csv_select)
 
+        # Sensor checkbox list
         sensor_frame = ttk.Frame(left_pane)
         left_pane.add(sensor_frame, weight=1)
-        ttk.Label(sensor_frame,
-                  text="3. Sensors in chosen CSV (click for detail)").pack(anchor="w")
+
+        header = ttk.Frame(sensor_frame)
+        header.pack(fill="x")
+        ttk.Label(header,
+                  text="3. Sensors (☑ tick to show in chart)").pack(side="left")
+        ttk.Button(header, text="Overview", width=9,
+                   command=self._show_csv_overview).pack(side="right", padx=1)
+        ttk.Button(header, text="None", width=5,
+                   command=self._uncheck_all_sensors).pack(side="right", padx=1)
+        ttk.Button(header, text="All", width=4,
+                   command=self._check_all_sensors).pack(side="right", padx=1)
 
         self.sensor_tree = ttk.Treeview(
             sensor_frame,
-            columns=("n_alerts", "max_score"),
-            show="tree headings", height=10)
-        self.sensor_tree.heading("#0", text="Sensor")
-        self.sensor_tree.heading("n_alerts", text="Alerts")
+            columns=("check", "sensor", "n_alerts", "max_score"),
+            show="headings", height=10)
+        self.sensor_tree.heading("check", text="")
+        self.sensor_tree.heading("sensor", text="Sensor")
+        self.sensor_tree.heading("n_alerts", text="Anomalies")
         self.sensor_tree.heading("max_score", text="Max")
-        self.sensor_tree.column("#0", width=220)
-        self.sensor_tree.column("n_alerts", width=50, anchor="e")
+        self.sensor_tree.column("check", width=28, anchor="center")
+        self.sensor_tree.column("sensor", width=185)
+        self.sensor_tree.column("n_alerts", width=56, anchor="e")
         self.sensor_tree.column("max_score", width=52, anchor="e")
         self.sensor_tree.pack(fill="both", expand=True)
-        self.sensor_tree.bind("<<TreeviewSelect>>", self._on_sensor_select)
+        self.sensor_tree.bind("<Button-1>", self._on_sensor_tree_click)
 
-        # ── Right panel: chart ────────────────────────────────────────
+        # Chart
         right = ttk.Frame(main_pane)
         main_pane.add(right, weight=3)
 
@@ -232,21 +238,20 @@ class AlertViewer:
         self.toolbar = NavigationToolbar2Tk(self.canvas, right)
         self.toolbar.update()
 
-        # ── Bottom: alert table ───────────────────────────────────────
+        # Alert table — 4 columns (anomaly_type omitted, always "anomaly")
         bottom = ttk.Frame(self.root)
         bottom.pack(fill="x", padx=8, pady=4)
         self.alert_title_var = tk.StringVar(
-            value="Alerts for chosen CSV / sensor (top 200, by score)")
+            value="Anomalies for chosen CSV (top 200, by score)")
         ttk.Label(bottom, textvariable=self.alert_title_var).pack(anchor="w")
 
         self.alert_tree = ttk.Treeview(
             bottom,
-            columns=("timestamp", "equipment_id", "anomaly_type",
+            columns=("timestamp", "equipment_id",
                      "confidence_score", "severity_level"),
             show="headings", height=5)
-        for c, w in (("timestamp", 180), ("equipment_id", 260),
-                     ("anomaly_type", 120), ("confidence_score", 90),
-                     ("severity_level", 90)):
+        for c, w in (("timestamp", 180), ("equipment_id", 300),
+                     ("confidence_score", 90), ("severity_level", 90)):
             self.alert_tree.heading(c, text=c.replace("_", " ").title())
             self.alert_tree.column(c, width=w, anchor="w")
         self.alert_tree.pack(fill="x")
@@ -290,10 +295,7 @@ class AlertViewer:
                         date = m.group(1)
                         entries.append({
                             "display": f"[scored] {date}",
-                            "folder_name": None,
-                            "date": date,
-                            "category": None,
-                        })
+                            "folder_name": None, "date": date, "category": None})
                         seen_dates.add(date)
             for p in self.alerts_dir.rglob("alerts_*.csv"):
                 m = re.search(r"alerts_(\d{4}-\d{2}-\d{2})\.csv", p.name)
@@ -301,10 +303,7 @@ class AlertViewer:
                     date = m.group(1)
                     entries.append({
                         "display": f"[alerts] {date}",
-                        "folder_name": None,
-                        "date": date,
-                        "category": None,
-                    })
+                        "folder_name": None, "date": date, "category": None})
                     seen_dates.add(date)
 
         entries.sort(key=lambda e: (e["date"] or "9999-99-99",
@@ -389,7 +388,6 @@ class AlertViewer:
             df["timestamp"] = pd.to_datetime(
                 df["timestamp"], errors="coerce", format="mixed")
 
-        # device / sensor from equipment_id
         eq_series = df["equipment_id"].astype(str)
         if "device" not in df.columns or "sensor" not in df.columns:
             split = eq_series.str.split("::", n=1, expand=True)
@@ -405,7 +403,6 @@ class AlertViewer:
             df["category"] + "/" + df["device"] + ".csv",
             df["device"] + ".csv",
         )
-
         if "is_alert" in df.columns:
             df["is_alert"] = df["is_alert"].astype(str).str.lower().isin(
                 ("true", "1", "1.0"))
@@ -413,7 +410,13 @@ class AlertViewer:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
         if "anomaly_type" in df.columns:
-            df["anomaly_type"] = df["anomaly_type"].fillna("normal").astype(str)
+            # Binary normalization: collapse legacy types to "anomaly" / "none"
+            df["anomaly_type"] = df["anomaly_type"].fillna(LABEL_NONE).astype(str)
+            df["anomaly_type"] = df["anomaly_type"].apply(
+                lambda v: LABEL_NONE
+                if str(v).lower() in ("none", "normal", "unknown", "")
+                else LABEL_ANOMALY
+            )
         return df
 
     # ── scan ─────────────────────────────────────────────────────────
@@ -424,8 +427,7 @@ class AlertViewer:
         text = self.date_var.get().strip()
         date = self._resolve_date(text)
         if not date:
-            self.status_var.set(
-                f"Invalid date/folder: '{text}'")
+            self.status_var.set(f"Invalid date/folder: '{text}'")
             return
 
         self._scanning = True
@@ -456,8 +458,6 @@ class AlertViewer:
             scores = self._load_scores_for_date(date)
             meta = self._load_meta_for_date(date)
 
-            # Only load raw data when scores are unavailable (scores CSV
-            # already carries timestamps + raw values for every sensor)
             if not scores.empty:
                 raw = {}
             else:
@@ -494,16 +494,18 @@ class AlertViewer:
             except Exception:
                 pass
 
+        self.selected_csv_key = None
+        self.checked_sensors = set()
+
         try:
             self._refresh_csv_list()
             n_csv = len(self.csv_tree.get_children())
             n_sensors = self._count_sensors()
             n_alerts = len(self.alerts_df)
             self.status_var.set(
-                f"{date}: {n_alerts} alerts · {n_csv} CSVs · "
+                f"{date}: {n_alerts} anomalies · {n_csv} CSVs · "
                 f"{n_sensors} sensors · thr={self.threshold:.3f}")
 
-            # Auto-select first Target CSV and chart its evaluation
             children = self.csv_tree.get_children()
             if children:
                 first = children[0]
@@ -525,30 +527,22 @@ class AlertViewer:
             return self.scores_df["equipment_id"].nunique()
         return len(self.raw_data)
 
-    # ── CSV list (Step 2) ────────────────────────────────────────────
+    # ── CSV list ─────────────────────────────────────────────────────
 
     def _build_csv_info(self):
-        """Return dict csv_key -> {display, category, device, sensors set,
-        n_rows, n_alerts, max_score}."""
         info = {}
 
         def ensure(csv_key, display, category, device):
             if csv_key not in info:
                 info[csv_key] = {
-                    "csv_key": csv_key,
-                    "display": display,
-                    "category": category,
-                    "device": device,
-                    "sensors": set(),
-                    "n_rows": 0,
-                    "n_alerts": 0,
-                    "max_score": 0.0,
-                    "alert_map": {},
-                    "score_map": {},
+                    "csv_key": csv_key, "display": display,
+                    "category": category, "device": device,
+                    "sensors": set(), "n_rows": 0,
+                    "n_alerts": 0, "max_score": 0.0,
+                    "alert_map": {}, "score_map": {},
                 }
             return info[csv_key]
 
-        # from scores_df
         if not self.scores_df.empty and "equipment_id" in self.scores_df.columns:
             for eq_id, grp in self.scores_df.groupby("equipment_id"):
                 device, sensor = _split_eq(eq_id)
@@ -569,15 +563,13 @@ class AlertViewer:
                         if "is_alert" in grp.columns else 0,
                     }
 
-        # from raw_data (if scores empty)
-        if not self.raw_data:
-            pass
-        else:
+        if self.raw_data:
+            existing = (set(self.scores_df["equipment_id"].astype(str).unique())
+                        if not self.scores_df.empty
+                        and "equipment_id" in self.scores_df.columns
+                        else set())
             for eq_id, df in self.raw_data.items():
-                if eq_id in (self.scores_df["equipment_id"].unique()
-                             if not self.scores_df.empty
-                             and "equipment_id" in self.scores_df.columns
-                             else []):
+                if str(eq_id) in existing:
                     continue
                 device, sensor = _split_eq(eq_id)
                 cat = ""
@@ -589,7 +581,6 @@ class AlertViewer:
                 rec["sensors"].add(str(eq_id))
                 rec["n_rows"] += (len(df) if df is not None else 0)
 
-        # from alerts_df
         if not self.alerts_df.empty and "equipment_id" in self.alerts_df.columns:
             for _, row in self.alerts_df.iterrows():
                 eq_id = str(row["equipment_id"])
@@ -634,7 +625,7 @@ class AlertViewer:
         for rec in rows:
             self.csv_tree.insert(
                 "", "end", iid=rec["csv_key"],
-                text=rec["display"][:34],
+                text=rec["display"][:32],
                 values=(len(rec["sensors"]), rec["n_alerts"],
                         f"{rec['max_score']:.3f}"),
             )
@@ -649,18 +640,21 @@ class AlertViewer:
             self.csv_tree.selection_set(children[0])
             self._on_csv_select(None)
 
-    # ── CSV selection (Step 2 → Step 3 + chart CSV evaluation) ───────
+    # ── CSV selection ────────────────────────────────────────────────
 
     def _on_csv_select(self, event):
         sel = self.csv_tree.selection()
         if not sel:
             return
         csv_key = sel[0]
+        new_csv = (csv_key != self.selected_csv_key)
         self.selected_csv_key = csv_key
         rec = self.csv_info.get(csv_key)
         if rec is None:
             return
         try:
+            if new_csv:
+                self.checked_sensors = set(str(x) for x in rec["sensors"])
             self._refresh_sensor_list(rec)
             self._plot_csv(csv_key)
             self._populate_alert_table(rec["sensors"])
@@ -671,40 +665,78 @@ class AlertViewer:
     def _refresh_sensor_list(self, rec):
         for item in self.sensor_tree.get_children():
             self.sensor_tree.delete(item)
-        eq_ids = sorted(rec["sensors"])
+        eq_ids = sorted(str(x) for x in rec["sensors"])
         rows = []
         for eq_id in eq_ids:
             device, sensor = _split_eq(eq_id)
             n_alerts = rec["alert_map"].get(eq_id, 0)
             max_s = rec["score_map"].get(eq_id, {}).get("max", 0.0)
-            if not max_s:
-                # fallback to alerts df max
-                if not self.alerts_df.empty:
-                    sub = self.alerts_df[
-                        self.alerts_df["equipment_id"].astype(str) == eq_id]
-                    if not sub.empty and "confidence_score" in sub.columns:
-                        max_s = float(sub["confidence_score"].max())
+            if not max_s and not self.alerts_df.empty:
+                sub = self.alerts_df[
+                    self.alerts_df["equipment_id"].astype(str) == eq_id]
+                if not sub.empty and "confidence_score" in sub.columns:
+                    max_s = float(sub["confidence_score"].max())
             rows.append((eq_id, sensor or eq_id, n_alerts, max_s))
         rows.sort(key=lambda t: (-t[2], -t[3], t[1]))
         for eq_id, label, n_alerts, max_s in rows:
+            mark = CHECKED if eq_id in self.checked_sensors else UNCHECKED
             self.sensor_tree.insert(
-                "", "end", iid=eq_id, text=label[:30],
-                values=(n_alerts, f"{max_s:.3f}"),
+                "", "end", iid=eq_id,
+                values=(mark, label[:26], n_alerts, f"{max_s:.3f}"),
             )
 
-    # ── Sensor drill-down ────────────────────────────────────────────
+    # ── checkbox interaction ─────────────────────────────────────────
 
-    def _on_sensor_select(self, event):
-        sel = self.sensor_tree.selection()
-        if not sel:
+    def _on_sensor_tree_click(self, event):
+        region = self.sensor_tree.identify_region(event.x, event.y)
+        if region not in ("cell", "tree"):
             return
-        eq_id = sel[0]
+        column = self.sensor_tree.identify_column(event.x)
+        row_id = self.sensor_tree.identify_row(event.y)
+        if not row_id:
+            return
+        if column == "#1":
+            if row_id in self.checked_sensors:
+                self.checked_sensors.discard(row_id)
+            else:
+                self.checked_sensors.add(row_id)
+            self._update_sensor_checkbox(row_id)
+            if self.selected_csv_key:
+                try:
+                    self._plot_csv(self.selected_csv_key)
+                except Exception as exc:
+                    print(f"[check] plot error: {exc}", flush=True)
+            return "break"
+
+    def _update_sensor_checkbox(self, eq_id):
+        mark = CHECKED if eq_id in self.checked_sensors else UNCHECKED
         try:
-            self._plot_sensor(eq_id)
-            self._populate_alert_table([eq_id])
-        except Exception as exc:
-            print(f"[sensor_select] error: {exc}", flush=True)
-            traceback.print_exc()
+            vals = list(self.sensor_tree.item(eq_id, "values"))
+            if not vals:
+                return
+            vals[0] = mark
+            self.sensor_tree.item(eq_id, values=vals)
+        except Exception:
+            pass
+
+    def _check_all_sensors(self):
+        if self.selected_csv_key and self.selected_csv_key in self.csv_info:
+            rec = self.csv_info[self.selected_csv_key]
+            self.checked_sensors = set(str(x) for x in rec["sensors"])
+            for eq_id in self.sensor_tree.get_children():
+                self._update_sensor_checkbox(eq_id)
+            self._plot_csv(self.selected_csv_key)
+
+    def _uncheck_all_sensors(self):
+        self.checked_sensors = set()
+        for eq_id in self.sensor_tree.get_children():
+            self._update_sensor_checkbox(eq_id)
+        if self.selected_csv_key:
+            self._plot_csv(self.selected_csv_key)
+
+    def _show_csv_overview(self):
+        if self.selected_csv_key:
+            self._plot_csv(self.selected_csv_key)
 
     # ── Data access helpers ──────────────────────────────────────────
 
@@ -713,19 +745,12 @@ class AlertViewer:
             return pd.DataFrame()
         return self.scores_df[self.scores_df["csv_key"] == csv_key].copy()
 
-    def _scores_for_sensor(self, eq_id):
-        if self.scores_df.empty or "equipment_id" not in self.scores_df.columns:
-            return pd.DataFrame()
-        return self.scores_df[
-            self.scores_df["equipment_id"].astype(str) == str(eq_id)
-        ].copy()
-
     def _alerts_for_csv(self, csv_key):
         if self.alerts_df.empty or "csv_key" not in self.alerts_df.columns:
             return pd.DataFrame()
         return self.alerts_df[self.alerts_df["csv_key"] == csv_key].copy()
 
-    # ── Plot: chosen CSV evaluation ──────────────────────────────────
+    # ── Plot: CSV evaluation of checked sensors ──────────────────────
 
     def _plot_csv(self, csv_key):
         rec = self.csv_info.get(csv_key)
@@ -736,21 +761,29 @@ class AlertViewer:
 
         self.figure.clear()
 
-        if csv_scores.empty and not rec["sensors"]:
-            self._show_message(f"No data for {rec['display']}")
+        all_sensors = sorted(str(x) for x in rec["sensors"])
+        color_map = {eq: LINE_COLORS[i % len(LINE_COLORS)]
+                     for i, eq in enumerate(all_sensors)}
+        sensors = sorted([eq for eq in all_sensors
+                          if eq in self.checked_sensors])
+
+        if not sensors:
+            self._show_message(
+                f"No sensors checked for {rec['display']}.\n"
+                f"Tick ☐ checkboxes in the sensor list to display them.")
             return
 
         ax1 = self.figure.add_subplot(211)
         ax2 = self.figure.add_subplot(212, sharex=ax1)
 
-        sensors = sorted(rec["sensors"])
-        color_map = {eq: LINE_COLORS[i % len(LINE_COLORS)]
-                     for i, eq in enumerate(sensors)}
-
         n_alerts = len(csv_alerts) if not csv_alerts.empty else rec["n_alerts"]
 
         if not csv_scores.empty and "equipment_id" in csv_scores.columns:
-            # Top panel: normalized value per sensor + alert markers
+            csv_scores = csv_scores[
+                csv_scores["equipment_id"].astype(str).isin(sensors)]
+
+            ylabel = "value"
+            anomaly_label_added = False
             for eq_id, grp in csv_scores.groupby("equipment_id"):
                 grp = grp.sort_values("timestamp")
                 device, sensor = _split_eq(eq_id)
@@ -769,25 +802,19 @@ class AlertViewer:
                          color=color, linewidth=1.1, alpha=0.9,
                          label=sensor or str(eq_id))
 
+                # Binary anomaly markers — single color, one legend entry
                 if "is_alert" in grp.columns:
                     flagged = grp[grp["is_alert"]]
                     if not flagged.empty:
-                        # align y values by index
                         y_flag = y.loc[flagged.index]
-                        types = (flagged["anomaly_type"]
-                                 if "anomaly_type" in flagged.columns
-                                 else pd.Series(["unknown"] * len(flagged),
-                                                index=flagged.index))
-                        for t, fgrp in flagged.groupby(types):
-                            mcolor = COLORS.get(str(t), "#e74c3c")
-                            ax1.scatter(
-                                fgrp["timestamp"],
-                                y_flag.loc[fgrp.index],
-                                color=mcolor, marker="x", s=45,
-                                linewidths=1.5, zorder=5,
-                                label=f"alert:{t}")
+                        lbl = (ANOMALY_LABEL if not anomaly_label_added
+                               else "_nolegend_")
+                        ax1.scatter(
+                            flagged["timestamp"], y_flag,
+                            color=ANOMALY_COLOR, marker="x", s=45,
+                            linewidths=1.5, zorder=5, label=lbl)
+                        anomaly_label_added = True
 
-            # Bottom panel: score curves + threshold
             for eq_id, grp in csv_scores.groupby("equipment_id"):
                 grp = grp.sort_values("timestamp")
                 color = color_map.get(str(eq_id), "#3498db")
@@ -800,10 +827,9 @@ class AlertViewer:
                             ax2.scatter(
                                 flagged["timestamp"],
                                 flagged["normalized_score"],
-                                color="#e74c3c", marker="o", s=22,
+                                color=ANOMALY_COLOR, marker="o", s=22,
                                 zorder=5)
 
-            # CSV max score across sensors
             if "normalized_score" in csv_scores.columns and len(sensors) > 1:
                 max_by_ts = (csv_scores.groupby("timestamp")["normalized_score"]
                              .max().sort_index())
@@ -811,35 +837,34 @@ class AlertViewer:
                          color="#2c3e50", linewidth=1.8,
                          label="CSV max score")
 
-            ax2.axhline(self.threshold, color="#e74c3c", linestyle="--",
+            ax2.axhline(self.threshold, color=ANOMALY_COLOR, linestyle="--",
                         linewidth=1.2,
                         label=f"threshold={self.threshold:.3f}")
             ax2.set_ylabel("anomaly score")
             ax2.set_ylim(0, 1.05)
             ax2.grid(alpha=0.3)
 
-            # Legend
             if len(sensors) <= 10:
                 ax1.legend(loc="upper right", fontsize=7, ncol=2)
             else:
-                ax1.legend(loc="upper right", fontsize=7,
-                           ncol=3, maxcols=3)
+                ax1.legend(loc="upper right", fontsize=7, ncol=3)
             ax2.legend(loc="lower right", fontsize=7)
 
-            # Adaptive time axis
-            t_min = csv_scores["timestamp"].min()
-            t_max = csv_scores["timestamp"].max()
-            self._set_time_axis(ax1, ax2, t_min, t_max)
+            if "timestamp" in csv_scores.columns:
+                t_min = csv_scores["timestamp"].min()
+                t_max = csv_scores["timestamp"].max()
+                self._set_time_axis(ax1, ax2, t_min, t_max)
 
             ax1.set_ylabel(ylabel)
             title = (f"Target CSV: {rec['display']}   |   "
-                     f"{len(sensors)} sensors, {n_alerts} alerts, "
-                     f"max score={rec['max_score']:.3f}")
+                     f"{len(sensors)}/{len(all_sensors)} sensors checked, "
+                     f"{n_alerts} anomalies, max score={rec['max_score']:.3f}")
             ax1.set_title(title, fontsize=10, loc="left", pad=8)
 
         else:
-            # Fallback: raw_data only (no evaluation scores)
+            # fallback: raw_data only (no scores CSV for this date)
             first = True
+            ylabel = "value"
             for eq_id in sensors:
                 df = self.raw_data.get(eq_id)
                 if df is None or df.empty:
@@ -853,7 +878,6 @@ class AlertViewer:
                     ylabel = "value (z-score per sensor)"
                 else:
                     y = vals
-                    ylabel = "value"
                 ax1.plot(df["timestamp"], y,
                          color=color_map.get(str(eq_id), "#3498db"),
                          linewidth=1.1, label=sensor or str(eq_id))
@@ -861,15 +885,13 @@ class AlertViewer:
             if first:
                 ax1.text(0.5, 0.5, "No raw data",
                          transform=ax1.transAxes, ha="center", color="#888")
-                ylabel = "value"
             else:
-                ylabel = "value"
                 ax1.legend(loc="upper right", fontsize=8)
             ax1.set_ylabel(ylabel)
             ax1.set_title(
                 f"Target CSV: {rec['display']}   |   "
-                f"{len(sensors)} sensors (no evaluation scores — click Scan "
-                f"with Auto-run on)",
+                f"{len(sensors)}/{len(all_sensors)} sensors checked "
+                f"(no evaluation scores — click Scan with Auto-run on)",
                 fontsize=10, loc="left", pad=8)
 
             ax2.text(0.5, 0.5,
@@ -877,9 +899,8 @@ class AlertViewer:
                      "(enable Auto-run detection and click Scan)",
                      ha="center", va="center", transform=ax2.transAxes,
                      color="#888", fontsize=10)
-            ax2.axhline(self.threshold, color="#e74c3c", linestyle="--",
-                        linewidth=1.2,
-                        label=f"threshold={self.threshold:.3f}")
+            ax2.axhline(self.threshold, color=ANOMALY_COLOR, linestyle="--",
+                        linewidth=1.2, label=f"threshold={self.threshold:.3f}")
             ax2.set_ylabel("anomaly score")
             ax2.set_ylim(0, 1.05)
             ax2.legend(loc="lower right", fontsize=7)
@@ -898,124 +919,6 @@ class AlertViewer:
 
         ax2.set_xlabel("time  (HH:MM)")
         ax1.grid(alpha=0.3)
-        self.figure.tight_layout()
-        self.canvas.draw_idle()
-
-    # ── Plot: single sensor detail ───────────────────────────────────
-
-    def _plot_sensor(self, eq_id):
-        self.figure.clear()
-        ax1 = self.figure.add_subplot(211)
-        ax2 = self.figure.add_subplot(212, sharex=ax1)
-
-        eq_scores = self._scores_for_sensor(eq_id)
-        if not self.alerts_df.empty and "equipment_id" in self.alerts_df.columns:
-            eq_alerts = self.alerts_df[
-                self.alerts_df["equipment_id"].astype(str) == str(eq_id)].copy()
-        else:
-            eq_alerts = pd.DataFrame()
-
-        device, sensor = _split_eq(eq_id)
-        category = ""
-        if not eq_scores.empty and "category" in eq_scores.columns:
-            category = str(eq_scores["category"].iloc[0] or "")
-        csv_display = f"{category}/{device}.csv" if category else f"{device}.csv"
-
-        # Top panel: raw value
-        df = None
-        if not eq_scores.empty and "value" in eq_scores.columns:
-            df = eq_scores.sort_values("timestamp").copy()
-            df = df.dropna(subset=["timestamp", "value"])
-            if not df.empty:
-                ax1.plot(df["timestamp"], df["value"],
-                         color="#2c3e50", linewidth=1.2, label="value")
-        elif self.raw_data.get(eq_id) is not None:
-            raw = self.raw_data[eq_id].sort_values("timestamp").copy()
-            raw["timestamp"] = pd.to_datetime(
-                raw["timestamp"], errors="coerce", format="mixed")
-            raw = raw.dropna(subset=["timestamp", "value"])
-            if not raw.empty:
-                df = raw
-                ax1.plot(df["timestamp"], df["value"],
-                         color="#2c3e50", linewidth=1.2, label="value")
-
-        if df is None or df.empty:
-            ax1.text(0.5, 0.5, "No value data",
-                     transform=ax1.transAxes, ha="center", color="#888")
-
-        # Markers from scores
-        plotted_alerts = 0
-        if not eq_scores.empty and "is_alert" in eq_scores.columns:
-            flagged = eq_scores[eq_scores["is_alert"]].dropna(
-                subset=["timestamp", "value"])
-            if not flagged.empty:
-                plotted_alerts = len(flagged)
-                for typ, grp in flagged.groupby(
-                        flagged["anomaly_type"].fillna("unknown")):
-                    color = COLORS.get(str(typ), "#7f8c8d")
-                    ax1.scatter(grp["timestamp"], grp["value"],
-                                color=color, marker="x", s=55,
-                                linewidths=1.6, label=f"alert:{typ}",
-                                zorder=5)
-        elif not eq_alerts.empty and df is not None and not df.empty:
-            eq_alerts["timestamp"] = pd.to_datetime(
-                eq_alerts["timestamp"], errors="coerce", format="mixed")
-            val_map = dict(zip(df["timestamp"], df["value"]))
-            eq_alerts["value"] = eq_alerts["timestamp"].map(val_map)
-            plotted = eq_alerts.dropna(subset=["value"])
-            if not plotted.empty:
-                plotted_alerts = len(plotted)
-                for typ, grp in plotted.groupby(
-                        plotted["anomaly_type"].fillna("unknown")):
-                    color = COLORS.get(str(typ), "#7f8c8d")
-                    ax1.scatter(grp["timestamp"], grp["value"],
-                                color=color, marker="x", s=55,
-                                linewidths=1.6, label=f"alert:{typ}",
-                                zorder=5)
-
-        ax1.set_title(
-            f"Target CSV: {csv_display}\n"
-            f"Sensor: {sensor or eq_id}   (alerts: {plotted_alerts})",
-            fontsize=10, loc="left", pad=8)
-        ax1.set_ylabel("value")
-        ax1.legend(loc="upper right", fontsize=8)
-        ax1.grid(alpha=0.3)
-
-        # Bottom panel: score curve
-        if not eq_scores.empty and "normalized_score" in eq_scores.columns:
-            s_sorted = eq_scores.sort_values("timestamp")
-            ax2.plot(s_sorted["timestamp"], s_sorted["normalized_score"],
-                     color="#3498db", linewidth=1.2, label="score")
-            if "is_alert" in s_sorted.columns:
-                flagged = s_sorted[s_sorted["is_alert"]]
-                if not flagged.empty:
-                    ax2.scatter(flagged["timestamp"],
-                                flagged["normalized_score"],
-                                color="#e74c3c", marker="o", s=30,
-                                zorder=5, label="alert")
-        else:
-            ax2.text(0.5, 0.5,
-                     "no evaluation score for this sensor",
-                     ha="center", va="center", transform=ax2.transAxes,
-                     color="#aaa", fontsize=10)
-
-        ax2.axhline(self.threshold, color="#e74c3c", linestyle="--",
-                    linewidth=1.2, label=f"threshold={self.threshold:.3f}")
-        ax2.set_ylabel("anomaly score")
-        ax2.set_xlabel("time  (HH:MM)")
-        ax2.set_ylim(0, 1.05)
-        ax2.legend(loc="upper right", fontsize=8)
-        ax2.grid(alpha=0.3)
-
-        t_min = t_max = None
-        if df is not None and not df.empty:
-            t_min, t_max = df["timestamp"].min(), df["timestamp"].max()
-        elif not eq_scores.empty and "timestamp" in eq_scores.columns:
-            t_min, t_max = (eq_scores["timestamp"].min(),
-                            eq_scores["timestamp"].max())
-        if t_min is not None and t_max is not None:
-            self._set_time_axis(ax1, ax2, t_min, t_max)
-
         self.figure.tight_layout()
         self.canvas.draw_idle()
 
@@ -1052,15 +955,14 @@ class AlertViewer:
         for item in self.alert_tree.get_children():
             self.alert_tree.delete(item)
         if self.alerts_df.empty or "equipment_id" not in self.alerts_df.columns:
-            self.alert_title_var.set(
-                "Alerts (0 — no alerts on this date)")
+            self.alert_title_var.set("Anomalies (0 — no anomalies on this date)")
             return
 
         eq_ids = set(str(x) for x in eq_ids)
         sub = self.alerts_df[
             self.alerts_df["equipment_id"].astype(str).isin(eq_ids)]
         self.alert_title_var.set(
-            f"Alerts for chosen CSV / sensor (showing top 200 of {len(sub)})")
+            f"Anomalies for chosen CSV (showing top 200 of {len(sub)})")
         if sub.empty:
             return
         sort_col = ("confidence_score"
@@ -1071,7 +973,6 @@ class AlertViewer:
             self.alert_tree.insert("", "end", values=(
                 str(row.get("timestamp", "")),
                 str(row.get("equipment_id", "")),
-                row.get("anomaly_type", ""),
                 f"{float(row.get('confidence_score', 0)):.3f}",
                 row.get("severity_level", ""),
             ))
