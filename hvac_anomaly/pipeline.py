@@ -1,7 +1,4 @@
-"""End-to-end pipeline wiring all 11 components together.
-
-Depends only on other hvac_anomaly modules (no CLI/UI imports).
-"""
+"""End-to-end pipeline wiring all 11 components together."""
 import logging
 from typing import Dict, List, Optional
 
@@ -61,6 +58,7 @@ class HVACAnomalyPipeline:
         self.reoptimizer = None
         self.batch_processor = None
         self.last_tuning_info: Dict = {}
+        self.last_processed_df: Optional[pd.DataFrame] = None
 
     # ─────────────────────────────────────────────────────────────────
     # Training / tuning
@@ -72,12 +70,7 @@ class HVACAnomalyPipeline:
         tuning_config: Optional[TuningConfig] = None,
         labeled_df: Optional[pd.DataFrame] = None,
     ) -> Dict:
-        """Tune + fit Isolation Forest (and the other detectors) + calibrate.
-
-        Uses hvac_anomaly.tuning.fit_pipeline.
-
-        Returns the tuning_info dict (best params, threshold, etc.).
-        """
+        """Tune + fit + calibrate. Iterates normalizations internally."""
         config = tuning_config or TuningConfig()
 
         result = _fit_pipeline(
@@ -92,6 +85,10 @@ class HVACAnomalyPipeline:
         self.ensemble = result["ensemble"]
         self.threshold_mgr = result["threshold_mgr"]
         self.last_tuning_info = result["tuning_info"]
+        self.last_processed_df = result.get("processed_df")
+
+        if "preprocessor" in result and result["preprocessor"] is not None:
+            self.preprocessor = result["preprocessor"]
 
         hierarchy = self.ingestion.get_hierarchical_structure()
         self.hierarchical = HierarchicalAnalyzer(hierarchy)
@@ -110,10 +107,11 @@ class HVACAnomalyPipeline:
     # Model persistence
     # ─────────────────────────────────────────────────────────────────
 
-    def save_models(self, train_date: str = "") -> str:
-        """Save fitted detectors + ensemble + threshold to disk."""
+    def save_models(self, train_date: str = "",
+                    filename: Optional[str] = None) -> str:
         if not self.detectors:
-            raise RuntimeError("Nothing to save — call initialize_detectors first")
+            raise RuntimeError(
+                "Nothing to save — call initialize_detectors first")
         payload = {
             "version": 3,
             "train_date": train_date,
@@ -121,21 +119,35 @@ class HVACAnomalyPipeline:
             "ensemble": self.ensemble,
             "threshold_mgr": self.threshold_mgr,
             "tuning_info": self.last_tuning_info,
+            "preprocessor_config": {
+                "interpolation_method": self.preprocessor.interpolation_method,
+                "rolling_window": self.preprocessor.rolling_window,
+                "normalization": self.preprocessor.normalization,
+            },
         }
-        path = _save_models(self.config.model_directory, payload)
+        path = _save_models(self.config.model_directory, payload,
+                            filename=filename)
         logger.info("Saved models → %s", path)
         return str(path)
 
-    def load_models(self) -> Optional[Dict]:
-        """Load cached models into this pipeline. Returns payload or None."""
-        payload = _load_models(self.config.model_directory)
+    def load_models(self, filename: Optional[str] = None) -> Optional[Dict]:
+        payload = _load_models(self.config.model_directory,
+                               filename=filename)
         if payload is None:
             return None
         self.detectors = payload["detectors"]
         self.ensemble = payload["ensemble"]
         self.threshold_mgr = payload["threshold_mgr"]
         self.last_tuning_info = payload.get("tuning_info", {})
-        # Rebuild auxiliary components that depend on fitted state
+
+        pre_config = payload.get("preprocessor_config")
+        if pre_config:
+            self.preprocessor = TimeSeriesPreprocessor(**pre_config)
+            logger.info("Loaded preprocessor config: %s", pre_config)
+        else:
+            logger.info("Loaded model has no preprocessor_config; "
+                        "using default zscore normalization")
+
         self.reoptimizer = ReOptimizationPipeline(
             self.config.re_optimization_schedule,
             {"grid_search": self.grid_search, "evaluator": self.evaluator},
@@ -145,8 +157,8 @@ class HVACAnomalyPipeline:
             self.ensemble, self.threshold_mgr, self.alert_gen,
             batch_size=self.config.batch_size,
         )
-        logger.info("Loaded models from cache (train_date=%s)",
-                    payload.get("train_date"))
+        logger.info("Loaded models (filename=%s, train_date=%s)",
+                    filename or "default", payload.get("train_date"))
         return payload
 
     # ─────────────────────────────────────────────────────────────────
@@ -154,26 +166,49 @@ class HVACAnomalyPipeline:
     # ─────────────────────────────────────────────────────────────────
 
     def score_date(self, date: str):
-        """Score one date. Returns (alerts, scores_df, threshold, n_sensors)."""
+        """Score a date in memory. Returns (alerts, scores_df, threshold, n_sensors)."""
         if not self.detectors:
-            raise RuntimeError("Call initialize_detectors or load_models first")
+            raise RuntimeError(
+                "Call initialize_detectors or load_models first")
         return _score_date(self, date)
 
-    def scan_date(self, date: str, output_dir: Optional[str] = None) -> Dict:
-        """Score one date AND write outputs to disk."""
+    def scan_date(self, date: str, output_dir: Optional[str] = None,
+                  write: bool = True) -> Dict:
+        """Score a date.
+
+        write=True  → compute + write scores/alerts/meta to disk
+        write=False → compute only, all results returned in memory (fast)
+        """
         if not self.detectors:
-            raise RuntimeError("Call initialize_detectors or load_models first")
+            raise RuntimeError(
+                "Call initialize_detectors or load_models first")
         out = output_dir or self.config.output_directory
-        return _scan_date(self, date, out)
+
+        if write:
+            return _scan_date(self, date, out)
+
+        # ← in-memory only — no files created, no disk I/O
+        alerts, scores_df, threshold, n_sensors = _score_date(self, date)
+        return {
+            "date": date,
+            "alerts": alerts,
+            "scores_df": scores_df,
+            "threshold": threshold,
+            "n_sensors": n_sensors,
+            "n_alerts": len(alerts),
+            "files": [],
+            "scores_path": None,
+            "meta_path": None,
+        }
 
     # ─────────────────────────────────────────────────────────────────
-    # Legacy range-run API (backward compat)
+    # Legacy range-run API
     # ─────────────────────────────────────────────────────────────────
 
     def run(self, start_date: str, end_date: str) -> Dict:
-        """Score a date range and write outputs. Prefer scan_date()."""
         if self.batch_processor is None:
-            raise RuntimeError("Call initialize_detectors or load_models first")
+            raise RuntimeError(
+                "Call initialize_detectors or load_models first")
 
         if start_date == end_date:
             result = self.scan_date(start_date)

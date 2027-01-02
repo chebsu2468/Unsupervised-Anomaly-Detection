@@ -1,13 +1,22 @@
 #!/usr/bin/env python
-"""plot_alerts_gui.py — desktop viewer: Date → Target CSV → Checkbox sensors → Chart.
+"""plot_alerts_gui.py — desktop viewer: Date → Target CSV → Chart.
 
-Binary classification: each point is either "anomaly" or "none".
+REAL-TIME SCORING:
+  - No disk writes of scores/alerts
+  - Pipeline cached per model — loaded once per model, reused
+  - CSV index cached on engine — rglob walk only happens once
+  - Date switch = ingest + preprocess + score → in-memory DataFrames
+
+Previous slow path (write scores CSV → read back) removed.
 """
 import argparse
 import json
+import pickle
 import re
 import threading
+import time
 import traceback
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -20,8 +29,7 @@ matplotlib.rcParams["font.sans-serif"] = [
     "PingFang HK", "PingFang TC", "PingFang SC",
     "Heiti TC", "Heiti SC",
     "Hiragino Sans GB",
-    "Arial Unicode MS",
-    "Microsoft JhengHei", "Microsoft YaHei",
+    "Arial Unicode MS", "Microsoft JhengHei", "Microsoft YaHei",
     "Noto Sans CJK TC", "Noto Sans CJK SC",
     "DejaVu Sans",
 ]
@@ -52,23 +60,22 @@ def _check_cjk_fonts():
         if found:
             print(f"[font] CJK fonts available: {found[:3]}", flush=True)
         else:
-            print("[font] WARNING: no CJK font found — Chinese will show as squares",
-                  flush=True)
+            print("[font] WARNING: no CJK font found", flush=True)
     except Exception as exc:
         print(f"[font] check failed: {exc}", flush=True)
 
 
 _check_cjk_fonts()
 
-
 CHECKED = "☑"
 UNCHECKED = "☐"
 
-# Binary classification — single color for all anomaly markers
 ANOMALY_COLOR = "#e74c3c"
 ANOMALY_LABEL = "anomaly"
 LABEL_ANOMALY = "anomaly"
 LABEL_NONE = "none"
+
+FOLDER_PREFIX = "__folder__"
 
 LINE_COLORS = [
     "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
@@ -87,13 +94,42 @@ def _split_eq(eq_id):
     return s, ""
 
 
+def _inspect_model_file(path: Path) -> dict:
+    info = {
+        "name": path.name, "path": str(path),
+        "train_date": "", "validated": False,
+        "threshold": None, "n_detectors": None,
+    }
+    try:
+        with open(path, "rb") as fh:
+            payload = pickle.load(fh)
+        info["train_date"] = str(payload.get("train_date", "") or "")
+        ti = payload.get("tuning_info", {}) or {}
+        info["validated"] = bool(ti.get("labeled_mode", False))
+        info["threshold"] = ti.get("threshold")
+        info["n_detectors"] = len(payload.get("detectors", {}) or {})
+    except Exception:
+        pass
+    return info
+
+
 class AlertViewer:
     def __init__(self, engine: DataIngestionEngine,
                  alerts_dir: str, threshold: float = 0.95,
-                 initial_date: str = None):
+                 initial_date: str = None,
+                 model_dir: str = None):
         self.engine = engine
         self.alerts_dir = Path(alerts_dir)
         self.threshold = float(threshold)
+        if model_dir:
+            self.model_dir = Path(model_dir)
+        else:
+            self.model_dir = Path(alerts_dir).resolve().parent / "models"
+        self.models = []
+        self.model_map = {}
+
+        # ← NEW: pipeline cache — one loaded pipeline per model file
+        self._pipeline_cache = {}
 
         self.alerts_df = pd.DataFrame()
         self.scores_df = pd.DataFrame()
@@ -102,13 +138,28 @@ class AlertViewer:
         self.entries = []
         self.entry_map = {}
         self._scanning = False
+        self.current_date = None
 
         self.selected_csv_key = None
         self.csv_info = {}
         self.checked_sensors = set()
 
+        self.pending_nav = None
+        self._suppress_csv_select = False
+
         self._build_ui()
         self._refresh_date_combo()
+        self._refresh_models()
+
+        # ← NEW: warm up CSV index cache (one-time rglob)
+        t0 = time.time()
+        try:
+            self.engine._all_csv_files()
+            n = len(getattr(self.engine, "_csv_cache", []) or [])
+            print(f"[init] CSV index cached: {n:,} files in "
+                  f"{time.time()-t0:.1f}s", flush=True)
+        except Exception as exc:
+            print(f"[warn] CSV index warm-up failed: {exc}", flush=True)
 
         if initial_date:
             resolved = self._resolve_date(initial_date)
@@ -117,19 +168,48 @@ class AlertViewer:
             self.date_var.set(self.entries[0]["display"])
 
         print(f"[init] {len(self.entries)} folder entries discovered", flush=True)
+        print(f"[init] categories: {self.engine.categories}", flush=True)
+        print(f"[init] {len(self.models)} model file(s) discovered in "
+              f"{self.model_dir}", flush=True)
         if self.date_var.get():
             self.root.after(200, self._scan_current_date)
         else:
             self.status_var.set(
                 "No folders under CSV_Output/. Check the path.")
 
+    # ── pipeline cache (NEW) ─────────────────────────────────────────
+
+    def _get_pipeline(self, model_file):
+        """Load (or return cached) pipeline for the given model file."""
+        key = model_file or "__default__"
+        if key in self._pipeline_cache:
+            return self._pipeline_cache[key]
+
+        print(f"[model] loading pipeline for "
+              f"{model_file or 'default'} ...", flush=True)
+        p = scan_date.get_pipeline(
+            source_dir=str(Path(self.engine.base_path).resolve()),
+            output_dir=str(self.alerts_dir.resolve()),
+            model_dir=str(self.model_dir.resolve()),
+            model_file=model_file,
+            verbose=True,
+        )
+        # Share the pre-warmed CSV index cache
+        try:
+            if getattr(self.engine, "_csv_cache", None) is not None:
+                p.ingestion._csv_cache = self.engine._csv_cache
+        except Exception:
+            pass
+        self._pipeline_cache[key] = p
+        return p
+
     # ── UI ───────────────────────────────────────────────────────────
 
     def _build_ui(self):
         self.root = tk.Tk()
         self.root.title(
-            "HVAC Anomaly Viewer — Date → Target CSV → Checkbox sensors → Chart")
-        self.root.geometry("1520x960")
+            "HVAC Anomaly Viewer — Date → Target CSV → Chart (real-time)")
+        self.root.geometry("1520x980")
 
         top = ttk.Frame(self.root)
         top.pack(fill="x", padx=8, pady=6)
@@ -150,9 +230,14 @@ class AlertViewer:
         ttk.Button(top, text="Refresh folders",
                    command=self._refresh_folders).pack(side="left", padx=(0, 8))
 
-        self.auto_run_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(top, text="Auto-run detection if missing",
-                        variable=self.auto_run_var).pack(side="left", padx=(0, 10))
+        self.prev_date_btn = ttk.Button(
+            top, text="◀ Prev date",
+            command=lambda: self._navigate_date(-1))
+        self.prev_date_btn.pack(side="left", padx=1)
+        self.next_date_btn = ttk.Button(
+            top, text="Next date ▶",
+            command=lambda: self._navigate_date(1))
+        self.next_date_btn.pack(side="left", padx=(1, 8))
 
         ttk.Label(top, text="Min score:").pack(side="left")
         self.min_score_var = tk.DoubleVar(value=0.0)
@@ -171,23 +256,39 @@ class AlertViewer:
         ttk.Label(top, textvariable=self.status_var,
                   foreground="#555").pack(side="right", padx=6)
 
+        model_bar = ttk.Frame(self.root)
+        model_bar.pack(fill="x", padx=8, pady=(0, 4))
+
+        ttk.Label(model_bar, text="Model:").pack(side="left")
+        self.model_var = tk.StringVar()
+        self.model_combo = ttk.Combobox(
+            model_bar, textvariable=self.model_var, width=56, state="readonly")
+        self.model_combo.pack(side="left", padx=4)
+        self.model_combo.bind("<<ComboboxSelected>>", self._on_model_selected)
+
+        ttk.Button(model_bar, text="Refresh models",
+                   command=self._refresh_models).pack(side="left", padx=(0, 8))
+
+        self.model_info_var = tk.StringVar(value="")
+        ttk.Label(model_bar, textvariable=self.model_info_var,
+                  foreground="#7f8c8d").pack(side="left", padx=6)
+
         main_pane = ttk.PanedWindow(self.root, orient="horizontal")
         main_pane.pack(fill="both", expand=True, padx=8, pady=4)
 
         left_pane = ttk.PanedWindow(main_pane, orient="vertical")
         main_pane.add(left_pane, weight=1)
 
-        # Target CSV list
         csv_frame = ttk.Frame(left_pane)
         left_pane.add(csv_frame, weight=2)
         ttk.Label(csv_frame,
-                  text="2. Target CSV (choose device file)").pack(anchor="w")
+                  text="2. Target CSV (grouped by folder)").pack(anchor="w")
 
         self.csv_tree = ttk.Treeview(
             csv_frame,
             columns=("n_sensors", "n_alerts", "max_score"),
             show="tree headings", height=14)
-        self.csv_tree.heading("#0", text="Target CSV")
+        self.csv_tree.heading("#0", text="Folder / CSV")
         self.csv_tree.heading("n_sensors", text="Cols")
         self.csv_tree.heading("n_alerts", text="Anomalies")
         self.csv_tree.heading("max_score", text="Max")
@@ -198,7 +299,6 @@ class AlertViewer:
         self.csv_tree.pack(fill="both", expand=True)
         self.csv_tree.bind("<<TreeviewSelect>>", self._on_csv_select)
 
-        # Sensor checkbox list
         sensor_frame = ttk.Frame(left_pane)
         left_pane.add(sensor_frame, weight=1)
 
@@ -228,7 +328,6 @@ class AlertViewer:
         self.sensor_tree.pack(fill="both", expand=True)
         self.sensor_tree.bind("<Button-1>", self._on_sensor_tree_click)
 
-        # Chart
         right = ttk.Frame(main_pane)
         main_pane.add(right, weight=3)
 
@@ -238,7 +337,6 @@ class AlertViewer:
         self.toolbar = NavigationToolbar2Tk(self.canvas, right)
         self.toolbar.update()
 
-        # Alert table — 4 columns (anomaly_type omitted, always "anomaly")
         bottom = ttk.Frame(self.root)
         bottom.pack(fill="x", padx=8, pady=4)
         self.alert_title_var = tk.StringVar(
@@ -255,6 +353,82 @@ class AlertViewer:
             self.alert_tree.heading(c, text=c.replace("_", " ").title())
             self.alert_tree.column(c, width=w, anchor="w")
         self.alert_tree.pack(fill="x")
+
+    # ── model discovery ──────────────────────────────────────────────
+
+    def _refresh_models(self):
+        self.models = []
+        self.model_map = {}
+        if self.model_dir.exists():
+            for p in sorted(self.model_dir.glob("*.pkl")):
+                info = _inspect_model_file(p)
+                self.models.append(info)
+
+        self.models.sort(
+            key=lambda m: (0 if m["validated"] else 1,
+                           m["train_date"] or "",
+                           m["name"]),
+        )
+
+        displays = ["(auto / default)"]
+        self.model_map["(auto / default)"] = None
+
+        for m in self.models:
+            tag = "validated" if m["validated"] else "trained"
+            parts = [m["name"], f"[{tag}]"]
+            if m["train_date"]:
+                parts.append(f"date={m['train_date']}")
+            if m["threshold"] is not None:
+                try:
+                    parts.append(f"thr={float(m['threshold']):.3f}")
+                except Exception:
+                    pass
+            display = "  ".join(parts)
+            displays.append(display)
+            self.model_map[display] = m["name"]
+
+        self.model_combo["values"] = displays
+        if self.model_var.get() not in displays:
+            validated = [d for d in displays[1:] if "[validated]" in d]
+            if validated:
+                self.model_var.set(validated[-1])
+            else:
+                self.model_var.set("(auto / default)")
+
+        self._update_model_info_label()
+        print(f"[models] {len(self.models)} model(s) found in {self.model_dir}",
+              flush=True)
+
+    def _selected_model_filename(self):
+        disp = (self.model_var.get() or "").strip()
+        return self.model_map.get(disp)
+
+    def _update_model_info_label(self):
+        fname = self._selected_model_filename()
+        if not fname:
+            self.model_info_var.set("using default models/hvac_models.pkl")
+            return
+        for m in self.models:
+            if m["name"] == fname:
+                bits = ["validated" if m["validated"] else "trained"]
+                if m["train_date"]:
+                    bits.append(f"date={m['train_date']}")
+                if m["threshold"] is not None:
+                    try:
+                        bits.append(f"thr={float(m['threshold']):.3f}")
+                    except Exception:
+                        pass
+                self.model_info_var.set("  ·  ".join(bits))
+                return
+        self.model_info_var.set(fname)
+
+    def _on_model_selected(self, event=None):
+        self._update_model_info_label()
+        fname = self._selected_model_filename()
+        print(f"[model-select] {fname or '(auto / default)'}", flush=True)
+        text = self.date_var.get().strip()
+        if self._resolve_date(text):
+            self._scan_current_date()
 
     # ── folder/date discovery ────────────────────────────────────────
 
@@ -286,26 +460,6 @@ class AlertViewer:
                     if date:
                         seen_dates.add(date)
 
-        if self.alerts_dir.exists():
-            scores_dir = self.alerts_dir / "scores"
-            if scores_dir.exists():
-                for p in scores_dir.glob("scores_*.csv"):
-                    m = re.search(r"scores_(\d{4}-\d{2}-\d{2})\.csv", p.name)
-                    if m and m.group(1) not in seen_dates:
-                        date = m.group(1)
-                        entries.append({
-                            "display": f"[scored] {date}",
-                            "folder_name": None, "date": date, "category": None})
-                        seen_dates.add(date)
-            for p in self.alerts_dir.rglob("alerts_*.csv"):
-                m = re.search(r"alerts_(\d{4}-\d{2}-\d{2})\.csv", p.name)
-                if m and m.group(1) not in seen_dates:
-                    date = m.group(1)
-                    entries.append({
-                        "display": f"[alerts] {date}",
-                        "folder_name": None, "date": date, "category": None})
-                    seen_dates.add(date)
-
         entries.sort(key=lambda e: (e["date"] or "9999-99-99",
                                      e["category"] or "zzz"))
         return entries
@@ -331,97 +485,129 @@ class AlertViewer:
         m = _ANY_DATE_RE.search(text)
         return m.group(1) if m else None
 
-    def _outputs_exist(self, date: str) -> bool:
-        scores_dir = self.alerts_dir / "scores"
-        return ((scores_dir / f"scores_{date}.csv").exists()
-                and (scores_dir / f"meta_{date}.json").exists())
+    # ── date navigation ──────────────────────────────────────────────
 
-    def _load_alerts_for_date(self, date):
-        dfs = []
-        for p in self.alerts_dir.rglob(f"alerts_{date}.csv"):
-            try:
-                df = pd.read_csv(p)
-                if not df.empty:
-                    dfs.append(df)
-            except Exception as exc:
-                print(f"[warn] could not read {p}: {exc}", flush=True)
-        if not dfs:
-            return pd.DataFrame()
-        return self._enrich_df(pd.concat(dfs, ignore_index=True))
+    def _available_dates(self):
+        dates = set()
+        for e in self.entries:
+            if e.get("category") and e.get("date"):
+                dates.add(e["date"])
+        return sorted(dates)
 
-    def _load_scores_for_date(self, date):
-        scores_dir = self.alerts_dir / "scores"
-        direct = scores_dir / f"scores_{date}.csv"
-        candidates = [direct] if direct.exists() else list(
-            self.alerts_dir.rglob(f"scores_{date}.csv"))
-        for c in candidates:
-            try:
-                df = pd.read_csv(c)
-                if df.empty:
-                    return df
-                return self._enrich_df(df)
-            except Exception as exc:
-                print(f"[warn] could not read scores {c}: {exc}", flush=True)
-        return pd.DataFrame()
+    def _first_csv_item(self):
+        for folder_id in self.csv_tree.get_children():
+            children = self.csv_tree.get_children(folder_id)
+            if children:
+                return children[0]
+        return None
 
-    def _load_meta_for_date(self, date):
-        scores_dir = self.alerts_dir / "scores"
-        direct = scores_dir / f"meta_{date}.json"
-        candidates = [direct] if direct.exists() else list(
-            self.alerts_dir.rglob(f"meta_{date}.json"))
-        for c in candidates:
-            try:
-                with open(c, "r", encoding="utf-8") as fh:
-                    return json.load(fh)
-            except Exception:
-                continue
-        return {}
+    def _navigate_date(self, direction: int):
+        if self._scanning:
+            self.status_var.set("Scan in progress — please wait")
+            return
+        if not self.current_date:
+            self.status_var.set("Scan a date first")
+            return
 
-    def _enrich_df(self, df: pd.DataFrame) -> pd.DataFrame:
+        date_list = self._available_dates()
+        if not date_list:
+            self.status_var.set("No dates available")
+            return
+
+        try:
+            current_idx = date_list.index(self.current_date)
+        except ValueError:
+            self.status_var.set(
+                f"Current date {self.current_date} not in available list")
+            return
+
+        target_idx = current_idx + direction
+        if target_idx < 0 or target_idx >= len(date_list):
+            self.status_var.set(
+                f"No {'next' if direction > 0 else 'previous'} date "
+                f"(at {'end' if target_idx >= len(date_list) else 'start'} "
+                f"of {len(date_list)} date(s))")
+            return
+
+        target_date = date_list[target_idx]
+
+        pending = None
+        if self.selected_csv_key:
+            pending = {
+                "csv_key": self.selected_csv_key,
+                "sensors": set(self.checked_sensors),
+            }
+
+        print(f"[nav] {direction:+d}: {self.current_date} → {target_date}  "
+              f"csv={self.selected_csv_key or '(none)'}  "
+              f"sensors={len(self.checked_sensors)}", flush=True)
+
+        self.date_var.set(target_date)
+        self._scan_current_date(pending_nav=pending)
+
+    def _apply_pending_nav(self, csv_key: str, sensors: set):
+        """After scan, restore CSV + sensors if possible. Direct plot."""
+        rec = self.csv_info.get(csv_key)
+        if rec is None:
+            print(f"[nav] csv not in csv_info: {csv_key}", flush=True)
+            self._select_first_csv()  # ← fallback: pick first CSV
+            return
+
+        self._suppress_csv_select = True
+        try:
+            if self.csv_tree.exists(csv_key):
+                self.csv_tree.selection_set(csv_key)
+                self.csv_tree.focus(csv_key)
+                self.csv_tree.see(csv_key)
+        except Exception as exc:
+            print(f"[nav] tree selection failed: {exc}", flush=True)
+        finally:
+            self._suppress_csv_select = False
+
+        self.selected_csv_key = csv_key
+
+        available = {str(x) for x in rec["sensors"]}
+        valid_sensors = sensors.intersection(available)
+        if not valid_sensors and available:
+            sorted_avail = sorted(available)
+            valid_sensors = {sorted_avail[0]}
+            print(f"[nav] sensors not found — using first: "
+                  f"{sorted_avail[0]}", flush=True)
+
+        self.checked_sensors = valid_sensors
+        self._refresh_sensor_list(rec)
+        self._plot_csv(csv_key)  # ← direct plot, no event dependency
+        self._populate_alert_table(rec["sensors"])
+        print(f"[nav] applied: csv={csv_key}  sensors={len(valid_sensors)}",
+              flush=True)
+
+    # ── enrichment helper ────────────────────────────────────────────
+
+    def _add_csv_keys(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Add csv_key + csv_display to a scores/alerts DataFrame."""
         if df is None or df.empty:
-            return pd.DataFrame() if df is None else df
-        df = df.copy()
-        if "equipment_id" not in df.columns:
             return df
-
-        if "timestamp" in df.columns:
-            df["timestamp"] = pd.to_datetime(
-                df["timestamp"], errors="coerce", format="mixed")
-
-        eq_series = df["equipment_id"].astype(str)
-        if "device" not in df.columns or "sensor" not in df.columns:
-            split = eq_series.str.split("::", n=1, expand=True)
-            df["device"] = split[0]
-            df["sensor"] = split[1].fillna("") if split.shape[1] > 1 else ""
-        if "category" not in df.columns:
-            df["category"] = ""
-        df["category"] = df["category"].fillna("").astype(str)
-
-        df["csv_key"] = df["category"] + "::" + df["device"]
-        df["csv_display"] = np.where(
-            df["category"].str.len() > 0,
-            df["category"] + "/" + df["device"] + ".csv",
-            df["device"] + ".csv",
-        )
-        if "is_alert" in df.columns:
+        df = df.copy()
+        if "csv_key" not in df.columns:
+            cat = df["category"].astype(str).fillna("")
+            dev = df["device"].astype(str).fillna("")
+            df["csv_key"] = cat + "::" + dev
+        if "csv_display" not in df.columns:
+            cat = df["category"].astype(str).fillna("")
+            dev = df["device"].astype(str).fillna("")
+            df["csv_display"] = np.where(
+                cat.str.len() > 0,
+                cat + "/" + dev + ".csv",
+                dev + ".csv",
+            )
+        if "is_alert" in df.columns and df["is_alert"].dtype != bool:
             df["is_alert"] = df["is_alert"].astype(str).str.lower().isin(
                 ("true", "1", "1.0"))
-        for col in ("value", "normalized_score", "confidence_score"):
-            if col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-        if "anomaly_type" in df.columns:
-            # Binary normalization: collapse legacy types to "anomaly" / "none"
-            df["anomaly_type"] = df["anomaly_type"].fillna(LABEL_NONE).astype(str)
-            df["anomaly_type"] = df["anomaly_type"].apply(
-                lambda v: LABEL_NONE
-                if str(v).lower() in ("none", "normal", "unknown", "")
-                else LABEL_ANOMALY
-            )
         return df
 
-    # ── scan ─────────────────────────────────────────────────────────
+    # ── scan (NEW real-time path) ────────────────────────────────────
 
-    def _scan_current_date(self):
+    def _scan_current_date(self, pending_nav=None):
         if self._scanning:
             return
         text = self.date_var.get().strip()
@@ -430,45 +616,59 @@ class AlertViewer:
             self.status_var.set(f"Invalid date/folder: '{text}'")
             return
 
+        self.pending_nav = pending_nav
+
         self._scanning = True
         self.scan_btn.config(state="disabled")
-        self.status_var.set(f"Scanning {date}...")
-        print(f"[scan] start: {date}  (text={text!r})", flush=True)
+        model_fname = self._selected_model_filename()
+        self.status_var.set(
+            f"Scoring {date}..." +
+            (f"  [{model_fname}]" if model_fname else ""))
+        print(f"[scan] start: {date}  model={model_fname or 'default'}  "
+              f"nav={pending_nav is not None}", flush=True)
 
         threading.Thread(
             target=self._do_scan, args=(date,), daemon=True).start()
 
     def _do_scan(self, date):
+        """Score date IN MEMORY using cached pipeline. No disk writes."""
         try:
-            if self.auto_run_var.get() and not self._outputs_exist(date):
-                self.root.after(0, lambda d=date: self.status_var.set(
-                    f"Running detection for {d}... (loading/training)"))
-                print(f"[scan] auto-running detection for {date} ...",
-                      flush=True)
-                project_root = Path(self.engine.base_path).resolve().parent
-                scan_date.run_date(
-                    date,
-                    source_dir=str(Path(self.engine.base_path).resolve()),
-                    output_dir=str(self.alerts_dir.resolve()),
-                    model_dir=str(project_root / "models"),
-                    log=lambda m: print(m, flush=True),
-                )
+            model_fname = self._selected_model_filename()
+            p = self._get_pipeline(model_fname)
 
-            alerts = self._load_alerts_for_date(date)
-            scores = self._load_scores_for_date(date)
-            meta = self._load_meta_for_date(date)
+            t0 = time.time()
+            alerts_list, scores_df, threshold, n_sensors = \
+                p.score_date(date)
+            elapsed = time.time() - t0
 
-            if not scores.empty:
-                raw = {}
+            # Build alerts_df from scores_df (fast — no DataFrame-from-list)
+            if not scores_df.empty:
+                scores_df = self._add_csv_keys(scores_df)
+                is_alert_mask = scores_df.get(
+                    "is_alert", pd.Series(False, index=scores_df.index))
+                alerts_df = scores_df[is_alert_mask].copy()
+                alerts_df["confidence_score"] = alerts_df["normalized_score"]
+                alerts_df["severity_level"] = np.where(
+                    alerts_df["normalized_score"] > 0.95,
+                    "high", "medium")
             else:
-                print(f"[scan] no scores CSV; ingesting raw data for {date}...",
-                      flush=True)
-                raw = self.engine.ingest_data(date, date)
+                alerts_df = pd.DataFrame()
 
-            print(f"[scan] loaded: alerts={len(alerts)} "
-                  f"scores={len(scores)} raw={len(raw)}", flush=True)
+            meta = {
+                "date": date,
+                "threshold": threshold,
+                "n_sensors": n_sensors,
+                "n_alerts": len(alerts_df),
+                "n_scored_rows": len(scores_df),
+                "elapsed_s": elapsed,
+            }
+
+            print(f"[scan] done: {date}  alerts={len(alerts_df)}  "
+                  f"scores={len(scores_df)}  thr={threshold:.4f}  "
+                  f"({elapsed:.1f}s)", flush=True)
+
             self.root.after(0, self._scan_done,
-                            date, alerts, raw, scores, meta, None)
+                            date, alerts_df, {}, scores_df, meta, None)
         except Exception as exc:
             print(f"[scan] error: {exc}", flush=True)
             traceback.print_exc()
@@ -481,8 +681,10 @@ class AlertViewer:
 
         if error is not None:
             self.status_var.set(f"Error scanning {date}: {error}")
+            self.pending_nav = None
             return
 
+        self.current_date = date
         self.alerts_df = alerts if alerts is not None else pd.DataFrame()
         self.raw_data = raw or {}
         self.scores_df = scores if scores is not None else pd.DataFrame()
@@ -499,35 +701,126 @@ class AlertViewer:
 
         try:
             self._refresh_csv_list()
-            n_csv = len(self.csv_tree.get_children())
+            n_csv = sum(len(self.csv_tree.get_children(f))
+                        for f in self.csv_tree.get_children())
             n_sensors = self._count_sensors()
             n_alerts = len(self.alerts_df)
+            model_fname = self._selected_model_filename() or "default"
+            elapsed = self.meta.get("elapsed_s", 0.0)
             self.status_var.set(
                 f"{date}: {n_alerts} anomalies · {n_csv} CSVs · "
-                f"{n_sensors} sensors · thr={self.threshold:.3f}")
+                f"{n_sensors} sensors · thr={self.threshold:.3f} · "
+                f"model={model_fname} · {elapsed:.1f}s")
 
-            children = self.csv_tree.get_children()
-            if children:
-                first = children[0]
-                self.csv_tree.selection_set(first)
-                self.csv_tree.focus(first)
-                self._on_csv_select(None)
+            # ── Selection logic ────────────────────────────────────
+            if self.pending_nav:
+                pending = self.pending_nav
+                self.pending_nav = None
+                pending_csv = pending["csv_key"]
+                pending_sensors = pending["sensors"]
+
+                if self.csv_tree.exists(pending_csv):
+                    self._apply_pending_nav(pending_csv, pending_sensors)
+                else:
+                    # Pending CSV not on this date → select first CSV
+                    self._select_first_csv()
             else:
-                self._show_message(
-                    f"No CSV data for {date}.\n"
-                    f"Check CSV_Output/ or enable Auto-run detection.")
+                self._select_first_csv()
+
+            # ── Safety net: force-redraw chart ─────────────────────
+            # Runs unconditionally at the end — catches any case where
+            # selection/plotting above failed silently.
+            self._force_redraw()
+
             print(f"[scan] ui ready: {n_csv} CSVs, {n_sensors} sensors",
                   flush=True)
         except Exception as exc:
             print(f"[scan_done] ui error: {exc}", flush=True)
             traceback.print_exc()
+            # Last-resort fallback
+            try:
+                self._show_message(f"Chart refresh error:\n{exc}")
+            except Exception:
+                pass
+
+    def _select_first_csv(self):
+        """Programmatically select the first CSV and directly plot it.
+
+        Does NOT rely on <<TreeviewSelect>> firing — plots explicitly
+        so the chart always updates.
+        """
+        first_csv = self._first_csv_item()
+        if not first_csv:
+            self._show_message(
+                f"No CSV data for {self.current_date}.\n"
+                f"Check filters (min score / search) or CSV_Output/.")
+            return
+
+        # Sync tree selection (visual)
+        self._suppress_csv_select = True
+        try:
+            self.csv_tree.selection_set(first_csv)
+            self.csv_tree.focus(first_csv)
+            self.csv_tree.see(first_csv)
+        except Exception as exc:
+            print(f"[select] tree selection failed: {exc}", flush=True)
+        finally:
+            self._suppress_csv_select = False
+
+        rec = self.csv_info.get(first_csv)
+        if rec is None:
+            print(f"[select] csv_info missing for: {first_csv}", flush=True)
+            self._show_message(f"CSV data not found: {first_csv}")
+            return
+
+        # Reset checked_sensors to first available sensor
+        self.selected_csv_key = first_csv
+        sorted_sensors = sorted(str(x) for x in rec["sensors"])
+        self.checked_sensors = {sorted_sensors[0]} if sorted_sensors else set()
+
+        # Update all panels — direct calls, no event dependency
+        self._refresh_sensor_list(rec)
+        self._plot_csv(first_csv)          # ← CHART REFRESH
+        self._populate_alert_table(rec["sensors"])
+
+    def _force_redraw(self):
+        """Final safety-net redraw. Called at the very end of _scan_done."""
+        if self.selected_csv_key and self.selected_csv_key in self.csv_info:
+            try:
+                self._plot_csv(self.selected_csv_key)
+            except Exception as exc:
+                print(f"[redraw] plot failed for "
+                      f"{self.selected_csv_key}: {exc}", flush=True)
+                traceback.print_exc()
+                self._show_message(f"Chart error: {exc}")
+        elif not self.csv_info:
+            self._show_message(
+                f"No CSV data for {self.current_date}.\n"
+                f"Check filters (min score / search) or CSV_Output/.")
+        else:
+            self._show_message(
+                "No CSV selected.\nClick a CSV in the folder tree.")
+
+    def _redraw_current(self):
+        """Manual redraw — hooked to the Redraw button."""
+        if self.selected_csv_key and self.selected_csv_key in self.csv_info:
+            rec = self.csv_info[self.selected_csv_key]
+            self._refresh_sensor_list(rec)
+            self._plot_csv(self.selected_csv_key)
+            self._populate_alert_table(rec["sensors"])
+            self.status_var.set(
+                f"Redrew: {self.selected_csv_key} "
+                f"({len(self.checked_sensors)} sensors)")
+        else:
+            self._show_message("No CSV selected")
+            self.status_var.set("No CSV selected to redraw")
 
     def _count_sensors(self):
         if not self.scores_df.empty and "equipment_id" in self.scores_df.columns:
             return self.scores_df["equipment_id"].nunique()
         return len(self.raw_data)
 
-    # ── CSV list ─────────────────────────────────────────────────────
+    # ── CSV list (folder-grouped) ────────────────────────────────────
 
     def _build_csv_info(self):
         info = {}
@@ -549,7 +842,7 @@ class AlertViewer:
                 row0 = grp.iloc[0]
                 cat = str(row0.get("category", "") or "")
                 csv_key = f"{cat}::{device}"
-                display = f"{cat}/{device}.csv" if cat else f"{device}.csv"
+                display = f"{device}.csv"
                 rec = ensure(csv_key, display, cat, device)
                 rec["sensors"].add(str(eq_id))
                 rec["n_rows"] += len(grp)
@@ -576,7 +869,7 @@ class AlertViewer:
                 if df is not None and not df.empty and "category" in df.columns:
                     cat = str(df["category"].iloc[0] or "")
                 csv_key = f"{cat}::{device}"
-                display = f"{cat}/{device}.csv" if cat else f"{device}.csv"
+                display = f"{device}.csv"
                 rec = ensure(csv_key, display, cat, device)
                 rec["sensors"].add(str(eq_id))
                 rec["n_rows"] += (len(df) if df is not None else 0)
@@ -587,7 +880,7 @@ class AlertViewer:
                 device, sensor = _split_eq(eq_id)
                 cat = str(row.get("category", "") or "")
                 csv_key = f"{cat}::{device}"
-                display = f"{cat}/{device}.csv" if cat else f"{device}.csv"
+                display = f"{device}.csv"
                 rec = ensure(csv_key, display, cat, device)
                 rec["sensors"].add(eq_id)
                 rec["n_alerts"] += 1
@@ -620,41 +913,84 @@ class AlertViewer:
                 continue
             rows.append(rec)
 
-        rows.sort(key=lambda r: (-r["n_alerts"], -r["max_score"],
-                                 r["display"]))
+        groups = defaultdict(list)
         for rec in rows:
+            cat = rec.get("category") or "OTHER"
+            groups[cat].append(rec)
+
+        for cat in sorted(groups, key=lambda c: c.lower()):
+            folder_id = f"{FOLDER_PREFIX}{cat}"
+            cat_recs = groups[cat]
+            total_sensors = sum(len(r["sensors"]) for r in cat_recs)
+            total_alerts = sum(r["n_alerts"] for r in cat_recs)
+            max_score = max((r["max_score"] for r in cat_recs), default=0.0)
+
             self.csv_tree.insert(
-                "", "end", iid=rec["csv_key"],
-                text=rec["display"][:32],
-                values=(len(rec["sensors"]), rec["n_alerts"],
-                        f"{rec['max_score']:.3f}"),
+                "", "end", iid=folder_id,
+                text=f"📁 {cat}",
+                values=(total_sensors, total_alerts,
+                        f"{max_score:.3f}"),
+                open=True,
             )
+
+            for rec in sorted(cat_recs,
+                              key=lambda r: (-r["n_alerts"],
+                                             r["display"].lower())):
+                self.csv_tree.insert(
+                    folder_id, "end", iid=rec["csv_key"],
+                    text=rec["display"][:32],
+                    values=(len(rec["sensors"]), rec["n_alerts"],
+                            f"{rec['max_score']:.3f}"),
+                )
 
     def _apply_filters(self):
         self._refresh_csv_list()
-        children = self.csv_tree.get_children()
-        if self.selected_csv_key in children:
+        if self.selected_csv_key and self.csv_tree.exists(self.selected_csv_key):
             self.csv_tree.selection_set(self.selected_csv_key)
+            self.csv_tree.see(self.selected_csv_key)
             self._on_csv_select(None)
-        elif children:
-            self.csv_tree.selection_set(children[0])
-            self._on_csv_select(None)
+        else:
+            first_csv = self._first_csv_item()
+            if first_csv:
+                self.csv_tree.selection_set(first_csv)
+                self.csv_tree.focus(first_csv)
+                self._on_csv_select(None)
 
     # ── CSV selection ────────────────────────────────────────────────
 
     def _on_csv_select(self, event):
+        if getattr(self, "_suppress_csv_select", False):
+            return
+
         sel = self.csv_tree.selection()
         if not sel:
+            # Nothing selected — but don't leave a stale chart if we have a key
+            if self.selected_csv_key and self.selected_csv_key in self.csv_info:
+                self._plot_csv(self.selected_csv_key)
             return
-        csv_key = sel[0]
+        csv_key = str(sel[0])
+
+        if csv_key.startswith(FOLDER_PREFIX):
+            try:
+                is_open = self.csv_tree.item(csv_key, "open")
+                self.csv_tree.item(csv_key, open=not is_open)
+            except Exception:
+                pass
+            return
+
         new_csv = (csv_key != self.selected_csv_key)
         self.selected_csv_key = csv_key
         rec = self.csv_info.get(csv_key)
         if rec is None:
+            print(f"[csv-select] rec missing for {csv_key}", flush=True)
             return
+
         try:
             if new_csv:
-                self.checked_sensors = set(str(x) for x in rec["sensors"])
+                sorted_sensors = sorted(str(x) for x in rec["sensors"])
+                self.checked_sensors = (
+                    {sorted_sensors[0]} if sorted_sensors else set()
+                )
             self._refresh_sensor_list(rec)
             self._plot_csv(csv_key)
             self._populate_alert_table(rec["sensors"])
@@ -738,7 +1074,7 @@ class AlertViewer:
         if self.selected_csv_key:
             self._plot_csv(self.selected_csv_key)
 
-    # ── Data access helpers ──────────────────────────────────────────
+    # ── Data access ──────────────────────────────────────────────────
 
     def _scores_for_csv(self, csv_key):
         if self.scores_df.empty or "csv_key" not in self.scores_df.columns:
@@ -750,11 +1086,14 @@ class AlertViewer:
             return pd.DataFrame()
         return self.alerts_df[self.alerts_df["csv_key"] == csv_key].copy()
 
-    # ── Plot: CSV evaluation of checked sensors ──────────────────────
+    # ── Plot ─────────────────────────────────────────────────────────
 
     def _plot_csv(self, csv_key):
         rec = self.csv_info.get(csv_key)
         if rec is None:
+            print(f"[plot] rec not found for csv_key={csv_key!r}; "
+                  f"csv_info has {len(self.csv_info)} keys", flush=True)
+            self._show_message(f"CSV not found: {csv_key}")
             return
         csv_scores = self._scores_for_csv(csv_key)
         csv_alerts = self._alerts_for_csv(csv_key)
@@ -802,7 +1141,6 @@ class AlertViewer:
                          color=color, linewidth=1.1, alpha=0.9,
                          label=sensor or str(eq_id))
 
-                # Binary anomaly markers — single color, one legend entry
                 if "is_alert" in grp.columns:
                     flagged = grp[grp["is_alert"]]
                     if not flagged.empty:
@@ -856,66 +1194,14 @@ class AlertViewer:
                 self._set_time_axis(ax1, ax2, t_min, t_max)
 
             ax1.set_ylabel(ylabel)
-            title = (f"Target CSV: {rec['display']}   |   "
+            cat_prefix = f"{rec['category']}/" if rec.get("category") else ""
+            title = (f"Target CSV: {cat_prefix}{rec['display']}   |   "
                      f"{len(sensors)}/{len(all_sensors)} sensors checked, "
                      f"{n_alerts} anomalies, max score={rec['max_score']:.3f}")
             ax1.set_title(title, fontsize=10, loc="left", pad=8)
 
         else:
-            # fallback: raw_data only (no scores CSV for this date)
-            first = True
-            ylabel = "value"
-            for eq_id in sensors:
-                df = self.raw_data.get(eq_id)
-                if df is None or df.empty:
-                    continue
-                df = df.sort_values("timestamp")
-                device, sensor = _split_eq(eq_id)
-                vals = df["value"].astype(float)
-                if len(sensors) > 1:
-                    std = vals.std(ddof=0)
-                    y = (vals - vals.mean()) / (std if std and std > 1e-12 else 1.0)
-                    ylabel = "value (z-score per sensor)"
-                else:
-                    y = vals
-                ax1.plot(df["timestamp"], y,
-                         color=color_map.get(str(eq_id), "#3498db"),
-                         linewidth=1.1, label=sensor or str(eq_id))
-                first = False
-            if first:
-                ax1.text(0.5, 0.5, "No raw data",
-                         transform=ax1.transAxes, ha="center", color="#888")
-            else:
-                ax1.legend(loc="upper right", fontsize=8)
-            ax1.set_ylabel(ylabel)
-            ax1.set_title(
-                f"Target CSV: {rec['display']}   |   "
-                f"{len(sensors)}/{len(all_sensors)} sensors checked "
-                f"(no evaluation scores — click Scan with Auto-run on)",
-                fontsize=10, loc="left", pad=8)
-
-            ax2.text(0.5, 0.5,
-                     "No evaluation scores for this date\n"
-                     "(enable Auto-run detection and click Scan)",
-                     ha="center", va="center", transform=ax2.transAxes,
-                     color="#888", fontsize=10)
-            ax2.axhline(self.threshold, color=ANOMALY_COLOR, linestyle="--",
-                        linewidth=1.2, label=f"threshold={self.threshold:.3f}")
-            ax2.set_ylabel("anomaly score")
-            ax2.set_ylim(0, 1.05)
-            ax2.legend(loc="lower right", fontsize=7)
-            ax2.grid(alpha=0.3)
-
-            t_min = t_max = None
-            for eq_id in sensors:
-                df = self.raw_data.get(eq_id)
-                if df is not None and not df.empty and "timestamp" in df.columns:
-                    ts = pd.to_datetime(df["timestamp"], errors="coerce",
-                                        format="mixed")
-                    t_min = ts.min() if t_min is None else min(t_min, ts.min())
-                    t_max = ts.max() if t_max is None else max(t_max, ts.max())
-            if t_min is not None and t_max is not None:
-                self._set_time_axis(ax1, ax2, t_min, t_max)
+            self._show_message("No scores available for this CSV")
 
         ax2.set_xlabel("time  (HH:MM)")
         ax1.grid(alpha=0.3)
@@ -995,6 +1281,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--alerts-dir", default="output")
     ap.add_argument("--source-dir", default="CSV_Output")
+    ap.add_argument("--model-dir", default=None)
     ap.add_argument("--categories", default="AMB,EXH,MAL")
     ap.add_argument("--date", default=None)
     ap.add_argument("--threshold", type=float, default=0.95)
@@ -1009,6 +1296,7 @@ def main():
         alerts_dir=args.alerts_dir,
         threshold=args.threshold,
         initial_date=args.date,
+        model_dir=args.model_dir,
     )
     viewer.run()
 

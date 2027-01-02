@@ -18,16 +18,12 @@ _DAY_PATTERN = re.compile(r"^(0[1-9]|[12]\d|3[01])$")
 _GENERIC_STEMS = {"data", "output", "readings", "values",
                   "sensor", "sensors", "log", "series"}
 
-# ── Timestamp column aliases (order matters: first match wins) ─────────
 TIMESTAMP_ALIASES = (
     "記錄時間", "記錄時間戳", "時間", "時間戳",
     "Time", "Timestamp", "Datetime", "DateTime",
     "Date_Time", "Date/Time", "record_time",
 )
 
-# Columns that are never sensor value columns. NOTE: "value" is intentionally
-# NOT in this set — CSVs with a column literally named "value" must have it
-# detected as the sensor value column.
 _METADATA_COLS = {
     "timestamp", "equipment_id", "system_id", "category",
     "date", "year", "source_file", "sensor",
@@ -57,14 +53,23 @@ class DataIngestionEngine:
     def __init__(self, base_path: str, categories: List[str]):
         self.base_path = Path(base_path)
         self.categories = list(categories)
+        self._csv_cache: Optional[List[Path]] = None  # ← NEW
+
+    def invalidate_csv_cache(self) -> None:  # ← NEW
+        self._csv_cache = None
 
     # ---- discovery ----------------------------------------------------
 
     def _all_csv_files(self) -> List[Path]:
+        # ← NEW: return cached list if available
+        if self._csv_cache is not None:
+            return self._csv_cache
         if not self.base_path.exists():
             logger.warning("Data directory missing: %s", self.base_path)
+            self._csv_cache = []
             return []
-        return sorted(self.base_path.rglob("*.csv"))
+        self._csv_cache = sorted(self.base_path.rglob("*.csv"))
+        return self._csv_cache
 
     def _relative_parts(self, path: Path) -> tuple:
         try:
@@ -126,14 +131,12 @@ class DataIngestionEngine:
             logger.warning("Empty CSV: %s", file_path)
             return None
 
-        # Rename timestamp alias → "timestamp"
         if "timestamp" not in df.columns:
             for alias in TIMESTAMP_ALIASES:
                 if alias in df.columns:
                     df = df.rename(columns={alias: "timestamp"})
                     break
 
-        # Fallback: unnamed index column written by pandas
         if "timestamp" not in df.columns and len(df.columns):
             first = df.columns[0]
             if first in ("", "Unnamed: 0"):
@@ -174,8 +177,6 @@ class DataIngestionEngine:
                     equipment_frames[eq_id] = group
         return equipment_frames
 
-    # ---- annotate + melt ---------------------------------------------
-
     def _annotate(self, df: pd.DataFrame, category: str, date: str,
                   csv_path: Path) -> Optional[pd.DataFrame]:
         df = df.copy()
@@ -193,7 +194,6 @@ class DataIngestionEngine:
         system_id = self._system_of(csv_path, df)
         file_stem = csv_path.stem.lstrip("_") or csv_path.stem
 
-        # Identify sensor (value) columns — numeric cols not in metadata set.
         value_cols: List[str] = []
         for c in df.columns:
             if c in _METADATA_COLS:
@@ -204,7 +204,6 @@ class DataIngestionEngine:
         if not value_cols:
             return None
 
-        # ── Case 1: wide CSV with multiple sensors → melt to long ──────
         if len(value_cols) > 1:
             meta_cols = [c for c in ("timestamp", "category", "date",
                                      "year", "source_file",
@@ -223,7 +222,6 @@ class DataIngestionEngine:
                     file_stem + "::" + melted["sensor"].astype(str))
             return melted
 
-        # ── Case 2: single sensor column ───────────────────────────────
         if "value" not in df.columns:
             df = df.rename(columns={value_cols[0]: "value"})
         df["sensor"] = value_cols[0]
@@ -232,8 +230,6 @@ class DataIngestionEngine:
         if "equipment_id" not in df.columns:
             df["equipment_id"] = file_stem
         return df
-
-    # ---- hierarchy ----------------------------------------------------
 
     def get_hierarchical_structure(self) -> Dict[str, List[str]]:
         hierarchy: Dict[str, set] = {}
@@ -250,8 +246,6 @@ class DataIngestionEngine:
                    else [file_stem])
             hierarchy.setdefault(system_id or category, set()).update(eqs)
         return {k: sorted(v) for k, v in hierarchy.items()}
-
-    # ---- diagnostic ---------------------------------------------------
 
     def diagnose(self, start_date: str = "0000-00-00",
                  end_date: str = "9999-99-99") -> List[Dict]:
@@ -270,15 +264,10 @@ class DataIngestionEngine:
 
 
 class CSVSerializer:
-    """Round-trip CSV serialization for time-series DataFrames."""
-
     @staticmethod
     def serialize(df: pd.DataFrame) -> str:
         return df.to_csv(index=False, float_format="%.17g")
 
     @staticmethod
     def deserialize(csv_text: str) -> pd.DataFrame:
-        return pd.read_csv(
-            StringIO(csv_text),
-            float_precision="round_trip",
-        )
+        return pd.read_csv(StringIO(csv_text), float_precision="round_trip")

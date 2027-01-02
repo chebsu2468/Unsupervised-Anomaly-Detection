@@ -1,13 +1,16 @@
 """Core tuning methodology for Isolation Forest.
 
-Owns:
-  - hyperparameter search spaces
-  - synthetic anomaly injection (label-free tuning)
-  - supervised tuning when labeled data is provided
-  - F-beta threshold calibration (FN-averse)
-  - fit_pipeline: single entry point that fits detectors, ensemble, threshold
+Iterates over normalization methods × contamination × IF hyperparameters,
+evaluates each combo by F-beta on labeled validation rows, picks the
+single best combo globally (one config for all sensors).
 
-This module has NO dependency on CLI or UI. Only numpy / pandas / sklearn.
+Also provides the label-CSV parsers (`build_labeled_df`) used by
+`validation.py` and `evaluate_against_labels.py`.
+
+NOTE on contamination: it only shifts sklearn's internal offset_ and has
+zero effect on the min-max-normalized scores our pipeline consumes. All
+contamination values will tie on F-beta. Included for completeness; drop
+to ["auto"] in the search space to save compute.
 """
 import itertools
 import logging
@@ -33,28 +36,22 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class TuningConfig:
-    """Hyperparameter search space + fitting parameters.
 
-    Isolation Forest: tuned by grid search (label-free or labeled).
-    Other algorithms: fitted with their defaults (no tuning).
-    """
-
-    # Isolation Forest search space
-    # n_estimators × max_samples × max_features = 3 × 3 × 2 = 18 combos
-    # Note: contamination does NOT affect decision_function scores, so we
-    # don't tune it — threshold calibration handles the boundary.
     isolation_forest_space: Dict[str, List] = field(default_factory=lambda: {
-        "n_estimators": [100, 200, 300],
-        "max_samples": ["auto", 0.3, 0.5],
-        "max_features": [1.0, 0.8],
+        "n_estimators": [100, 200],
+        "contamination": ["auto", 0.05, 0.1],
+        "max_samples": ["auto", 0.5],
+        "max_features": [1.0],
     })
 
-    # Training / calibration
-    max_fit_rows: int = 20_000
-    calibration_quantile: float = 0.999   # used when no labels
-    fbeta_beta: float = 2.0               # FN-averse (recall weighted 4×)
+    normalization_methods: List[str] = field(
+        default_factory=lambda: ["zscore", "minmax", "robust"]
+    )
 
-    # Synthetic anomaly injection (used when no labels)
+    max_fit_rows: int = 20_000
+    calibration_quantile: float = 0.999
+    fbeta_beta: float = 2.0
+
     n_point_anomalies: int = 20
     n_step_anomalies: int = 8
     n_drift_anomalies: int = 4
@@ -64,66 +61,7 @@ class TuningConfig:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Synthetic anomaly injection (label-free proxy)
-# ──────────────────────────────────────────────────────────────────────
-
-def inject_synthetic_anomalies(df: pd.DataFrame,
-                                config: TuningConfig
-                                ) -> Tuple[pd.DataFrame, np.ndarray]:
-    """Inject known anomalies into a copy of a single-sensor time series.
-
-    Returns (df_with_injected_values, label_mask_with_1_for_anomalies).
-    Patterns match common HVAC failures:
-      - point: sudden 6σ spike
-      - step:  sustained 3σ offset for 12 samples (~1 hour at 5-min resolution)
-      - drift: gradual +5σ ramp over 24 samples
-    """
-    rng = np.random.default_rng(config.synthetic_seed)
-    out = df.sort_values("timestamp").reset_index(drop=True).copy()
-    n = len(out)
-    y = np.zeros(n, dtype=int)
-    std = float(out["value"].std()) or 1.0
-
-    # Point spikes
-    if n >= 4:
-        idx = rng.choice(n, size=min(config.n_point_anomalies, n // 4),
-                         replace=False)
-        out.loc[idx, "value"] += 6 * std
-        y[idx] = 1
-
-    # Sustained step
-    for _ in range(config.n_step_anomalies):
-        start = int(rng.integers(0, max(1, n - 12)))
-        end = min(start + 12, n)
-        out.loc[start:end, "value"] += 3 * std
-        y[start:end] = 1
-
-    # Gradual drift
-    for _ in range(config.n_drift_anomalies):
-        start = int(rng.integers(0, max(1, n - 24)))
-        end = min(start + 24, n)
-        ramp = np.linspace(0, 5 * std, end - start)
-        out.loc[start:end, "value"] += ramp
-        y[start:end] = 1
-
-    return out, y
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Helpers
-# ──────────────────────────────────────────────────────────────────────
-
-def _extract_X(df: pd.DataFrame) -> np.ndarray:
-    cols = [c for c in FEATURE_COLUMNS if c in df.columns]
-    if cols:
-        return df[cols].fillna(0).values
-    if "value" in df.columns:
-        return df[["value"]].fillna(0).values
-    raise ValueError("No usable feature columns in data")
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Label CSV handling (supports flat + structured formats)
+# Label CSV handling (flat + structured formats)
 # ──────────────────────────────────────────────────────────────────────
 
 def _detect_label_columns(df: pd.DataFrame) -> Tuple[str, str]:
@@ -139,7 +77,7 @@ def _detect_label_columns(df: pd.DataFrame) -> Tuple[str, str]:
         cl = str(c).strip().lower()
         if ts_col is None and cl in (
                 "timestamp", "time", "datetime", "date_time",
-                "記錄時間", "時間", "時間戳", "record_time", "record_time"):
+                "記錄時間", "時間", "時間戳", "record_time"):
             ts_col = c
         if label_col is None and (
                 "anomaly" in cl or cl in ("label", "is_anomaly", "target")):
@@ -258,26 +196,82 @@ def build_labeled_df(processed_df: pd.DataFrame,
     )
 
 
-def _sweep_threshold(scores: np.ndarray, y: np.ndarray,
-                     beta: float) -> Tuple[float, float]:
-    """Sweep thresholds and return (best_fbeta, best_threshold)."""
-    if len(scores) == 0 or y.sum() == 0:
-        return 0.0, 0.95
-    lo = float(np.quantile(scores, 0.50))
-    hi = float(np.quantile(scores, 0.9999))
-    if hi - lo < 1e-9:
-        return 0.0, float(hi)
-    best_fb, best_thr = 0.0, float(hi)
-    for thr in np.linspace(lo, hi, 100):
-        pred = (scores >= thr).astype(int)
-        fb = fbeta_score(y, pred, beta=beta, zero_division=0)
-        if fb > best_fb:
-            best_fb, best_thr = fb, float(thr)
-    return best_fb, best_thr
+# ──────────────────────────────────────────────────────────────────────
+# Synthetic anomaly injection (label-free proxy)
+# ──────────────────────────────────────────────────────────────────────
+
+def inject_synthetic_anomalies(df: pd.DataFrame, config: TuningConfig
+                                ) -> Tuple[pd.DataFrame, np.ndarray]:
+    rng = np.random.default_rng(config.synthetic_seed)
+    out = df.sort_values("timestamp").reset_index(drop=True).copy()
+    n = len(out)
+    y = np.zeros(n, dtype=int)
+    std = float(out["value"].std()) or 1.0
+
+    if n >= 4:
+        idx = rng.choice(n, size=min(config.n_point_anomalies, n // 4),
+                         replace=False)
+        out.loc[idx, "value"] += 6 * std
+        y[idx] = 1
+
+    for _ in range(config.n_step_anomalies):
+        start = int(rng.integers(0, max(1, n - 12)))
+        end = min(start + 12, n)
+        out.loc[start:end, "value"] += 3 * std
+        y[start:end] = 1
+
+    for _ in range(config.n_drift_anomalies):
+        start = int(rng.integers(0, max(1, n - 24)))
+        end = min(start + 24, n)
+        ramp = np.linspace(0, 5 * std, end - start)
+        out.loc[start:end, "value"] += ramp
+        y[start:end] = 1
+
+    return out, y
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Core tuning: grid search over Isolation Forest hyperparameters
+# Feature extraction helper
+# ──────────────────────────────────────────────────────────────────────
+
+def _extract_X(df: pd.DataFrame) -> np.ndarray:
+    cols = [c for c in FEATURE_COLUMNS if c in df.columns]
+    if cols:
+        return df[cols].fillna(0).values
+    if "value" in df.columns:
+        return df[["value"]].fillna(0).values
+    raise ValueError("No usable feature columns in data")
+
+
+def _sweep_threshold(scores: np.ndarray, y: np.ndarray,
+                     beta: float) -> Tuple[float, float, float, float]:
+    """Sweep thresholds; return (best_fbeta, thr, precision, recall)."""
+    if len(scores) == 0 or y.sum() == 0:
+        return 0.0, 0.95, 0.0, 0.0
+    lo = float(np.quantile(scores, 0.50))
+    hi = float(np.quantile(scores, 0.9999))
+    if hi - lo < 1e-9:
+        return 0.0, float(hi), 0.0, 0.0
+    beta2 = beta ** 2
+    best = (0.0, float(hi), 0.0, 0.0)
+    for thr in np.linspace(lo, hi, 100):
+        pred = (scores >= thr).astype(int)
+        tp = int(((pred == 1) & (y == 1)).sum())
+        fp = int(((pred == 1) & (y == 0)).sum())
+        fn = int(((pred == 0) & (y == 1)).sum())
+        if tp + fn == 0:
+            continue
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        recall = tp / (tp + fn) if (tp + fn) else 0.0
+        denom = beta2 * precision + recall
+        fb = ((1 + beta2) * precision * recall / denom) if denom > 0 else 0.0
+        if fb > best[0]:
+            best = (fb, float(thr), precision, recall)
+    return best
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Isolation Forest grid search (within a single normalization)
 # ──────────────────────────────────────────────────────────────────────
 
 def tune_isolation_forest(
@@ -285,19 +279,7 @@ def tune_isolation_forest(
     config: TuningConfig,
     labeled_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[Dict, List[Dict]]:
-    """Grid-search Isolation Forest hyperparameters.
-
-    Two modes:
-      1) labeled_df provided (has 'label' column, 0/1):
-         fit each candidate on fit_df (assumed normal), score on labeled_df,
-         pick params maximizing F-beta (beta=config.fbeta_beta, FN-averse).
-      2) no labels:
-         inject synthetic anomalies into fit_df, fit each candidate on clean
-         fit_df, score on injected, pick params maximizing F-beta.
-
-    Returns (best_params, history).
-    """
-    # ── Evaluation set ─────────────────────────────────────────────
+    """Grid search IF hyperparams for a FIXED normalization."""
     if labeled_df is not None and "label" in labeled_df.columns:
         X_eval = _extract_X(labeled_df)
         y_eval = labeled_df["label"].astype(int).values
@@ -309,7 +291,6 @@ def tune_isolation_forest(
         mode = "synthetic"
 
     X_fit = _extract_X(fit_df)
-
     if len(X_fit) == 0 or len(X_eval) == 0:
         logger.warning("tune_isolation_forest: empty fit or eval data")
         return {}, []
@@ -326,8 +307,8 @@ def tune_isolation_forest(
             model = IsolationForest(random_state=config.random_state, **params)
             model.fit(X_fit)
             scores = -model.decision_function(X_eval)
-            fbeta, _thr = _sweep_threshold(scores, y_eval,
-                                            beta=config.fbeta_beta)
+            fbeta, thr, prec, rec = _sweep_threshold(
+                scores, y_eval, beta=config.fbeta_beta)
             history.append({"params": params, "fbeta": fbeta, "mode": mode})
             if fbeta > best_score:
                 best_score, best_params = fbeta, params
@@ -349,25 +330,20 @@ def calibrate_threshold(
     quantile: float = 0.999,
     beta: float = 2.0,
 ) -> float:
-    """Pick a threshold for the ensemble score.
-
-    With labels: sweep thresholds, maximize F-beta (FN-averse).
-    Without labels: use the given quantile of the score distribution.
-    """
     scores = np.asarray(scores, dtype=float)
     if len(scores) == 0:
         return 0.95
     if labels is not None:
         y = np.asarray(labels, dtype=int)
         if y.sum() > 0:
-            best_fb, best_thr = _sweep_threshold(scores, y, beta=beta)
-            if best_fb > 0:
-                return best_thr
+            fb, thr, _, _ = _sweep_threshold(scores, y, beta=beta)
+            if fb > 0:
+                return thr
     return float(np.quantile(scores, quantile))
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Full fit: detectors + ensemble + calibrated threshold
+# Full fit: iterate normalizations, pick winner, fit + calibrate
 # ──────────────────────────────────────────────────────────────────────
 
 def fit_pipeline(
@@ -377,134 +353,209 @@ def fit_pipeline(
     algorithms: List[str],
     labeled_df: Optional[pd.DataFrame] = None,
 ) -> Dict:
-    """Fit all detectors + ensemble + threshold into a bundle.
-
-    Returns dict:
-      {
-        "detectors":       {algorithm_name: AnomalyDetector},
-        "ensemble":        EnsembleManager,
-        "threshold_mgr":   ThresholdManager,
-        "tuning_info":     {...}
-      }
+    """Iterate over normalization methods. For each:
+      1. Re-preprocess training_df with that normalization
+      2. Re-join label keys
+      3. Tune + fit IF on that normalization's features
+      4. Score labeled rows, compute F-beta
+    Pick the single best normalization (global — one config for all sensors).
     """
-    processed = preprocessor.preprocess(training_df)
+    # Extract label keys (equipment_id, timestamp, label) for re-join
+    label_keys = None
+    if labeled_df is not None and not labeled_df.empty:
+        needed = ("equipment_id", "timestamp", "label")
+        if all(c in labeled_df.columns for c in needed):
+            lk = labeled_df[list(needed)].copy()
+            lk["equipment_id"] = lk["equipment_id"].astype(str)
+            lk["timestamp"] = pd.to_datetime(lk["timestamp"],
+                                             errors="coerce", format="mixed")
+            lk = lk.dropna(subset=["timestamp"])
+            label_keys = lk
+            print(f"[tuning] extracted {len(label_keys)} label keys for re-join")
 
-    # ── Fit data: exclude labeled anomalies if labels provided ──────
-    if labeled_df is not None and "label" in labeled_df.columns:
-        anomalies = labeled_df[labeled_df["label"] == 1]
-        if not anomalies.empty:
-            proc_key = (
-                processed["equipment_id"].astype(str) + "::"
-                + pd.to_datetime(processed["timestamp"], errors="coerce",
-                                 format="mixed").dt.strftime("%Y-%m-%d %H:%M:%S")
-            )
-            anom_key = (
-                anomalies["equipment_id"].astype(str) + "::"
-                + pd.to_datetime(anomalies["timestamp"], errors="coerce",
-                                 format="mixed").dt.strftime("%Y-%m-%d %H:%M:%S")
-            )
-            anomaly_set = set(anom_key.dropna())
-            fit_df = processed[~proc_key.isin(anomaly_set)].copy()
-            fit_mode = "exclude_labeled_anomalies"
-        else:
-            fit_df = processed.copy()
-            fit_mode = "all_training"
-    else:
-        fit_df = processed.copy()
-        fit_mode = "all_training"
+    norm_methods = list(getattr(config, "normalization_methods", None)
+                        or ["zscore"])
+    if not norm_methods:
+        norm_methods = ["zscore"]
 
-    max_fit = config.max_fit_rows
-    if len(fit_df) > max_fit:
-        fit_df_sample = fit_df.sample(max_fit,
-                                      random_state=config.random_state)
-    else:
-        fit_df_sample = fit_df
+    best_overall = None
+    norm_history: List[Dict] = []
 
-    # ── Tune Isolation Forest ──────────────────────────────────────
-    best_if_params: Dict = {}
-    if_history: List[Dict] = []
-    if "isolation_forest" in algorithms:
-        best_if_params, if_history = tune_isolation_forest(
-            fit_df_sample, config, labeled_df=labeled_df)
-        if best_if_params:
-            logger.info("IF best params: %s", best_if_params)
+    for norm in norm_methods:
+        print(f"\n[tuning] === normalization: {norm} ===")
 
-    # ── Fit all detectors ──────────────────────────────────────────
-    detectors: Dict[str, AnomalyDetector] = {}
+        fresh_pre = TimeSeriesPreprocessor(
+            interpolation_method=preprocessor.interpolation_method,
+            rolling_window=preprocessor.rolling_window,
+            normalization=norm,
+        )
+        processed = fresh_pre.preprocess(training_df)
 
-    if "isolation_forest" in algorithms:
-        try:
-            det = AnomalyDetector("isolation_forest", **best_if_params)
-            det.fit(fit_df_sample)
-            detectors["isolation_forest"] = det
-        except Exception as exc:
-            logger.warning("IF fit failed: %s", exc)
+        # Re-join labels onto freshly processed data
+        re_labeled = None
+        if label_keys is not None and not label_keys.empty:
+            p_join = processed.copy()
+            p_join["equipment_id"] = p_join["equipment_id"].astype(str)
+            p_join["timestamp"] = pd.to_datetime(p_join["timestamp"],
+                                                 errors="coerce", format="mixed")
+            re_labeled = p_join.merge(
+                label_keys, on=["equipment_id", "timestamp"], how="inner"
+            ).drop_duplicates(subset=["equipment_id", "timestamp"], keep="last")
 
-    for algo in algorithms:
-        if algo == "isolation_forest" or algo in detectors:
+        if re_labeled is None or re_labeled.empty:
+            print(f"[tuning] norm={norm}: no labeled rows after re-join")
+            norm_history.append({"normalization": norm,
+                                 "status": "no_labeled_rows"})
             continue
-        try:
-            det = AnomalyDetector(algo)
-            det.fit(fit_df_sample)
-            detectors[algo] = det
-        except Exception as exc:
-            logger.warning("%s fit failed: %s", algo, exc)
 
-    ensemble = EnsembleManager(detectors)
+        n_anom = int((re_labeled["label"] == 1).sum())
+        n_norm = int((re_labeled["label"] == 0).sum())
+        print(f"[tuning] norm={norm}: re-joined {len(re_labeled)} labeled rows "
+              f"({n_anom} anomaly, {n_norm} normal)")
 
-    # ── Calibrate threshold ────────────────────────────────────────
-    if labeled_df is not None and "label" in labeled_df.columns \
-            and not labeled_df.empty:
-        # Score labeled points with the fitted ensemble → F-beta sweep
+        if n_anom == 0:
+            norm_history.append({"normalization": norm,
+                                 "status": "no_anomalies"})
+            continue
+
+        # Fit set: exclude labeled anomalies
+        proc_eq_ts = (
+            processed["equipment_id"].astype(str) + "::"
+            + pd.to_datetime(processed["timestamp"], errors="coerce",
+                             format="mixed").dt.strftime("%Y-%m-%d %H:%M:%S")
+        )
+        anom_rows = re_labeled[re_labeled["label"] == 1]
+        anom_eq_ts = set(
+            anom_rows["equipment_id"].astype(str) + "::"
+            + pd.to_datetime(anom_rows["timestamp"], errors="coerce",
+                             format="mixed").dt.strftime("%Y-%m-%d %H:%M:%S")
+        )
+        fit_df = processed[~proc_eq_ts.isin(anom_eq_ts)].copy()
+
+        if len(fit_df) < 50:
+            print(f"[tuning] norm={norm}: too few fit rows ({len(fit_df)})")
+            norm_history.append({"normalization": norm,
+                                 "status": "too_few_fit_rows"})
+            continue
+
+        # Subsample for fit
+        max_fit = config.max_fit_rows
+        if len(fit_df) > max_fit:
+            fit_df_sample = fit_df.sample(max_fit,
+                                          random_state=config.random_state)
+        else:
+            fit_df_sample = fit_df
+
+        # Tune IF on this normalization's features
+        best_if_params: Dict = {}
+        if_history: List[Dict] = []
+        if "isolation_forest" in algorithms:
+            best_if_params, if_history = tune_isolation_forest(
+                fit_df_sample, config, labeled_df=re_labeled)
+            print(f"[tuning] norm={norm}: best IF params = {best_if_params}")
+
+        # Fit all detectors
+        detectors: Dict[str, AnomalyDetector] = {}
+        for algo in algorithms:
+            try:
+                if algo == "isolation_forest":
+                    det = AnomalyDetector("isolation_forest", **best_if_params)
+                else:
+                    det = AnomalyDetector(algo)
+                det.fit(fit_df_sample)
+                detectors[algo] = det
+            except Exception as exc:
+                print(f"[warn] {algo} fit failed (norm={norm}): {exc}")
+
+        if not detectors:
+            norm_history.append({"normalization": norm,
+                                 "status": "no_detectors"})
+            continue
+
+        ensemble = EnsembleManager(detectors)
+
+        # Score labeled rows with fitted ensemble
         individual = {}
         for name, det in detectors.items():
             try:
-                individual[name] = det.detect(labeled_df)["normalized_score"]
-            except Exception:
-                continue
-        if individual:
-            combined = ensemble.combine_scores(individual)
-            y_lab = labeled_df["label"].astype(int).values
-            threshold = calibrate_threshold(
-                combined.values, labels=y_lab,
-                quantile=config.calibration_quantile,
-                beta=config.fbeta_beta,
-            )
-        else:
-            threshold = config.calibration_quantile and 0.95
-    else:
-        calib_df = fit_df_sample
-        individual = {}
-        for name, det in detectors.items():
-            try:
-                individual[name] = det.detect(calib_df)["normalized_score"]
-            except Exception:
-                continue
-        if individual:
-            combined = ensemble.combine_scores(individual)
-            threshold = calibrate_threshold(
-                combined.values, labels=None,
-                quantile=config.calibration_quantile,
-            )
-        else:
-            threshold = 0.95
+                individual[name] = det.detect(re_labeled)["normalized_score"]
+            except Exception as exc:
+                print(f"[warn] detector {name} failed on labeled: {exc}")
+        if not individual:
+            norm_history.append({"normalization": norm,
+                                 "status": "no_scores"})
+            continue
+
+        combined = ensemble.combine_scores(individual)
+        y_true = re_labeled["label"].astype(int).values
+        y_score = combined.values.astype(float)
+
+        beta = config.fbeta_beta
+        best_fb, best_thr, precision, recall = _sweep_threshold(
+            y_score, y_true, beta=beta)
+
+        if best_fb == 0.0:
+            best_thr = float(np.quantile(y_score, config.calibration_quantile))
+
+        print(f"[tuning] norm={norm}: F{beta:g}={best_fb:.4f} "
+              f"P={precision:.3f} R={recall:.3f} thr={best_thr:.4f}")
+
+        norm_history.append({
+            "normalization": norm,
+            "best_if_params": best_if_params,
+            "fbeta": best_fb,
+            "precision": precision,
+            "recall": recall,
+            "threshold": best_thr,
+        })
+
+        if best_overall is None or best_fb > best_overall["fbeta"]:
+            best_overall = {
+                "normalization": norm,
+                "best_if_params": best_if_params,
+                "fbeta": best_fb,
+                "threshold": best_thr,
+                "precision": precision,
+                "recall": recall,
+                "detectors": detectors,
+                "ensemble": ensemble,
+                "preprocessor": fresh_pre,
+                "if_history": if_history,
+                "processed_df": processed,
+            }
+
+    if best_overall is None:
+        raise RuntimeError(
+            "No normalization candidate produced a valid model. "
+            "Check that labels join correctly and both classes are present.")
+
+    print(f"\n[tuning] ★★ WINNER: normalization={best_overall['normalization']}, "
+          f"F{config.fbeta_beta:g}={best_overall['fbeta']:.4f}, "
+          f"thr={best_overall['threshold']:.4f}")
 
     threshold_mgr = ThresholdManager()
-    threshold_mgr.type_thresholds["ensemble"] = threshold
-    logger.info("Calibrated ensemble threshold = %.4f", threshold)
+    threshold_mgr.type_thresholds["ensemble"] = best_overall["threshold"]
 
     tuning_info = {
-        "best_if_params": best_if_params,
-        "if_history": if_history,
-        "threshold": threshold,
-        "n_detectors": len(detectors),
-        "fit_mode": fit_mode,
+        "best_if_params": best_overall["best_if_params"],
+        "if_history": best_overall.get("if_history", []),
+        "threshold": best_overall["threshold"],
+        "n_detectors": len(best_overall["detectors"]),
+        "fit_mode": ("exclude_labeled_anomalies"
+                     if labeled_df is not None else "all_training"),
         "labeled_mode": labeled_df is not None,
+        "best_normalization": best_overall["normalization"],
+        "normalization_history": norm_history,
+        "fbeta": best_overall["fbeta"],
+        "precision": best_overall["precision"],
+        "recall": best_overall["recall"],
     }
 
     return {
-        "detectors": detectors,
-        "ensemble": ensemble,
+        "detectors": best_overall["detectors"],
+        "ensemble": best_overall["ensemble"],
         "threshold_mgr": threshold_mgr,
         "tuning_info": tuning_info,
+        "preprocessor": best_overall["preprocessor"],
+        "processed_df": best_overall.get("processed_df"),
     }

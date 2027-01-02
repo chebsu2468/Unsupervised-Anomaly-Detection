@@ -11,9 +11,11 @@ logger = logging.getLogger(__name__)
 class TimeSeriesPreprocessor:
 
     def __init__(self, interpolation_method: str = "linear",
-                 rolling_window: int = 12):
+                 rolling_window: int = 12,
+                 normalization: str = "zscore"):
         self.interpolation_method = interpolation_method
         self.rolling_window = rolling_window
+        self.normalization = normalization
 
     def preprocess(self, raw_data: pd.DataFrame) -> pd.DataFrame:
         df = self._ensure_sorted(raw_data.copy())
@@ -45,8 +47,19 @@ class TimeSeriesPreprocessor:
     def normalize(self, df: pd.DataFrame) -> pd.DataFrame:
         if "value" not in df.columns:
             return df
+        method = getattr(self, "normalization", "zscore")
+        if method == "zscore":
+            fn = self._zscore
+        elif method == "minmax":
+            fn = self._minmax
+        elif method == "robust":
+            fn = self._robust
+        elif method == "none":
+            fn = self._identity
+        else:
+            raise ValueError(f"Unknown normalization method: {method}")
         df["normalized_value"] = (
-            df.groupby("equipment_id")["value"].transform(self._zscore)
+            df.groupby("equipment_id")["value"].transform(fn)
         )
         return df
 
@@ -56,6 +69,26 @@ class TimeSeriesPreprocessor:
         if std == 0 or np.isnan(std):
             return pd.Series(np.zeros(len(s)), index=s.index)
         return (s - s.mean()) / std
+
+    @staticmethod
+    def _minmax(s: pd.Series) -> pd.Series:
+        lo, hi = s.min(), s.max()
+        if (hi - lo) < 1e-12 or np.isnan(hi - lo):
+            return pd.Series(np.zeros(len(s)), index=s.index)
+        return (s - lo) / (hi - lo)
+
+    @staticmethod
+    def _robust(s: pd.Series) -> pd.Series:
+        median = s.median()
+        q1, q3 = s.quantile(0.25), s.quantile(0.75)
+        iqr = q3 - q1
+        if iqr < 1e-12 or np.isnan(iqr):
+            return pd.Series(np.zeros(len(s)), index=s.index)
+        return (s - median) / iqr
+
+    @staticmethod
+    def _identity(s: pd.Series) -> pd.Series:
+        return s
 
     def engineer_features(self, df: pd.DataFrame) -> pd.DataFrame:
         if "normalized_value" not in df.columns:
